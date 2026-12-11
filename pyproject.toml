@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pixelforge-cli"
+version = "1.0.0"
+description = "Universal True Pixel Art conversion, multi-palette locking, sprite-sheet slicing, and AI visual-critic patching toolkit."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10.0.0",
+    "numpy>=1.24.0",
+]
+
+[project.scripts]
+pixelforge = "pixelforge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["skills/pixelforge/scripts"]
+include = ["pixelforge*"]

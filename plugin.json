@@ -1,0 +1,21 @@
+{
+  "name": "pixelforge",
+  "displayName": "PixelForge",
+  "version": "1.0.0",
+  "description": "Turn AI images, photos, or sprite sheets into razor-sharp 1px=1px true pixel art with adaptive/retro palettes, exact canvas sizing, automatic chroma despill, dithering, and iterative visual patching.",
+  "author": {
+    "name": "SaChiaChe",
+    "url": "https://github.com/SaChiaChe"
+  },
+  "homepage": "https://github.com/SaChiaChe/pixelforge-plugin",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SaChiaChe/pixelforge-plugin"
+  },
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Create a 32x32 16-bit RPG character sprite with transparent background using PixelForge",
+    "Convert this photo into a 64x64 4-color Game Boy pixel art portrait with Bayer dithering",
+    "Generate a 4-frame walking sprite sheet sliced into aligned 32x32 frames and verify visually"
+  ]
+}

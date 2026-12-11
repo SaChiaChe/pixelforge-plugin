@@ -1,0 +1,273 @@
+"""Layered, user-customizable configuration & style presets for PixelForge."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+# General-purpose style presets tuned for different pixel-art categories
+PRESETS: dict[str, dict[str, Any]] = {
+    "sprite": {
+        "description": "Standalone outlined character, pet, prop, or building sprite (transparent background)",
+        "remove_background": True,
+        "outline_boost": True,
+        "outline_dark_luma": 68.0,
+        "outline_ratio_threshold": 0.28,
+        "despill": True,
+        "dither": "none",
+        "crop_to_content": True,
+        "content_padding": 1,
+        "clean_orphans": True,
+        "max_colors": 24,
+    },
+    "lineless": {
+        "description": "Modern lineless indie / glowing neon / soft pastel sprite without dark contour outlines",
+        "remove_background": True,
+        "outline_boost": False,
+        "despill": True,
+        "dither": "none",
+        "crop_to_content": True,
+        "content_padding": 1,
+        "clean_orphans": True,
+        "max_colors": 24,
+    },
+    "icon": {
+        "description": "Crisp small UI / RPG inventory icon (16x16 to 32x32, compact palette)",
+        "remove_background": True,
+        "outline_boost": True,
+        "outline_dark_luma": 68.0,
+        "outline_ratio_threshold": 0.30,
+        "despill": True,
+        "dither": "none",
+        "crop_to_content": True,
+        "content_padding": 0,
+        "clean_orphans": True,
+        "max_colors": 16,
+    },
+    "tile": {
+        "description": "Full-bleed seamless top-down ground, water, or wall tile (keeps edges intact, no alpha cutout)",
+        "remove_background": False,
+        "outline_boost": False,
+        "despill": False,
+        "dither": "none",
+        "crop_to_content": False,
+        "content_padding": 0,
+        "clean_orphans": False,
+        "max_colors": 16,
+    },
+    "scene": {
+        "description": "Full-bleed pixel-art background, landscape, or banner (keeps background, subtle dithering option)",
+        "remove_background": False,
+        "outline_boost": False,
+        "despill": False,
+        "dither": "bayer2",
+        "crop_to_content": False,
+        "content_padding": 0,
+        "clean_orphans": False,
+        "max_colors": 32,
+    },
+    "photo": {
+        "description": "Convert a real photograph, avatar selfie, or smooth illustration into authentic retro pixel art",
+        "remove_background": False,
+        "outline_boost": False,
+        "despill": False,
+        "dither": "bayer4",
+        "crop_to_content": False,
+        "content_padding": 0,
+        "clean_orphans": False,
+        "max_colors": 24,
+        "default_fit": "64x64",
+    },
+}
+
+# General defaults — neutral, balanced, and overrideable via pixelforge.json or CLI flags
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "preset": "sprite",
+    "palette": "auto",
+    "palette_file": "",
+    "max_colors": 24,
+    "target_width": 0,
+    "target_height": 0,
+    "fit": "",
+    "anchor": "center",
+    "dither": "none",
+    "bg_hex": "",
+    "bg_tol": 26.0,
+    "chroma_key": True,
+    "despill": True,
+    "outline_boost": None,      # None -> inherit from preset
+    "remove_background": None,  # None -> inherit from preset
+    "crop_to_content": None,    # None -> inherit from preset
+    "content_padding": None,    # None -> inherit from preset
+    "core_fraction": 0.52,
+    "outline_luma": 68.0,
+    "outline_ratio": 0.28,
+    "scale_preview": 0,
+    "export_critic_sheet": True,
+    "min_cell": 3.0,
+    "max_cell": 72.0,
+}
+
+
+@dataclass
+class ResolvedSettings:
+    """Merged settings produced from defaults -> user config -> workspace config -> CLI overrides."""
+
+    values: dict[str, Any]
+    loaded_files: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.values)
+
+
+def parse_size_spec(spec: str | None) -> tuple[int, int] | None:
+    """Parse '32' -> (32, 32) or '64x48' -> (64, 48). Empty string -> None."""
+    raw = (spec or "").strip().lower()
+    if not raw:
+        return None
+    if "x" in raw:
+        parts = raw.split("x", 1)
+        w, h = int(parts[0].strip()), int(parts[1].strip())
+    else:
+        w = h = int(raw)
+    if w < 1 or h < 1:
+        raise ValueError(f"Size must be positive integers, got: {spec!r}")
+    return (w, h)
+
+
+def discover_config_paths(
+    *,
+    explicit_path: str | Path | None = None,
+    cwd: str | Path | None = None,
+) -> list[Path]:
+    """Return existing config files in precedence order (lowest to highest)."""
+    home = Path.home()
+    work = Path(cwd) if cwd else Path.cwd()
+    candidates: list[Path] = [
+        home / ".config" / "pixelforge" / "config.json",
+        home / ".pixelforge.json",
+    ]
+    env_cfg = os.environ.get("PIXELFORGE_CONFIG", "").strip()
+    if env_cfg:
+        candidates.append(Path(env_cfg))
+    candidates.extend([
+        work / ".pixelforge.json",
+        work / "pixelforge.json",
+    ])
+    if explicit_path:
+        p = Path(explicit_path)
+        if not p.exists():
+            raise FileNotFoundError(f"Explicit PixelForge config not found: {p}")
+        candidates.append(p)
+
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    for c in candidates:
+        try:
+            resolved = c.resolve()
+        except OSError:
+            resolved = c
+        if resolved not in seen and c.is_file():
+            seen.add(resolved)
+            existing.append(c)
+    return existing
+
+
+def load_resolved_settings(
+    *,
+    explicit_path: str | Path | None = None,
+    cwd: str | Path | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> ResolvedSettings:
+    """
+    Merge PixelForge configuration layers cleanly:
+    1. Built-in general defaults
+    2. User global config (~/.config/pixelforge/config.json, ~/.pixelforge.json)
+    3. PIXELFORGE_CONFIG env var
+    4. Workspace config (.pixelforge.json / pixelforge.json)
+    5. Explicit --config file
+    6. Preset defaults for any unset fields
+    7. Direct CLI overrides (highest priority)
+    """
+    merged = dict(DEFAULT_SETTINGS)
+    loaded: list[str] = []
+
+    for cfg_path in discover_config_paths(explicit_path=explicit_path, cwd=cwd):
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Config file {cfg_path} must contain a JSON object")
+        for k, v in raw.items():
+            if k.startswith("_"):
+                continue  # allow `_comment` documentation keys cleanly
+            merged[k] = v
+        loaded.append(str(cfg_path))
+
+    # Apply preset name override early so preset defaults match the chosen preset
+    cli_overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
+    preset_name = str(cli_overrides.get("preset", merged.get("preset", "sprite"))).strip().lower()
+    if preset_name not in PRESETS:
+        raise ValueError(f"Unknown preset {preset_name!r}. Valid presets: {', '.join(PRESETS.keys())}")
+    merged["preset"] = preset_name
+    preset_defaults = PRESETS[preset_name]
+
+    # Fill preset-driven fields ONLY if not explicitly customized in config files
+    for key in ("remove_background", "outline_boost", "crop_to_content", "content_padding"):
+        if merged.get(key) is None:
+            merged[key] = preset_defaults[key]
+
+    # If user didn't customize max_colors/dither/despill/clean_orphans in config file, adopt preset value
+    # (Track whether user explicitly set keys in loaded files)
+    user_set_keys: set[str] = set()
+    for p_str in loaded:
+        data = json.loads(Path(p_str).read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            user_set_keys.update(k for k in data.keys() if not k.startswith("_"))
+
+    for key in ("despill", "dither", "clean_orphans", "max_colors", "outline_dark_luma", "outline_ratio_threshold"):
+        if key in preset_defaults and key not in user_set_keys:
+            if key == "outline_dark_luma":
+                merged["outline_luma"] = preset_defaults[key]
+            elif key == "outline_ratio_threshold":
+                merged["outline_ratio"] = preset_defaults[key]
+            else:
+                merged[key] = preset_defaults[key]
+
+    # Apply final CLI overrides
+    merged.update(cli_overrides)
+
+    # Photo preset safety fallback: if no explicit size/fit provided, default to 64x64 instead of noisy grid auto-detect
+    if (
+        preset_name == "photo"
+        and not merged.get("fit")
+        and not merged.get("target_width")
+        and not merged.get("target_height")
+    ):
+        merged["fit"] = preset_defaults.get("default_fit", "64x64")
+
+    return ResolvedSettings(values=merged, loaded_files=loaded)
+
+
+def write_default_config(dest: str | Path, *, preset: str = "sprite", palette: str = "auto") -> Path:
+    """Create a clean, self-documented user-editable `pixelforge.json`."""
+    p = Path(dest)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    template = {
+        "_comment": "PixelForge customizable defaults. Edit any field; CLI flags always override this file.",
+        "preset": preset,
+        "palette": palette,
+        "palette_file": "",
+        "max_colors": 24,
+        "fit": "",
+        "anchor": "center",
+        "dither": "none",
+        "bg_hex": "",
+        "bg_tol": 26.0,
+        "chroma_key": True,
+        "despill": True,
+        "scale_preview": 4,
+        "export_critic_sheet": True,
+    }
+    p.write_text(json.dumps(template, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return p

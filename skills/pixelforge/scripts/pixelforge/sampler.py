@@ -1,0 +1,706 @@
+"""Universal True Pixel Art sampler: presets, exact canvas fitting, chroma despill, Bayer dithering & CIELAB palette locking."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Sequence
+
+import numpy as np
+from PIL import Image
+
+from .grid_detect import DetectedGrid, detect_pixel_grid, optimize_grid_phase
+from .palettes import STARDEW_COZY_PALETTE
+
+_BAYER2 = (np.array([[0, 2], [3, 1]], dtype=np.float32) / 4.0) - 0.375
+_BAYER4 = (
+    np.array(
+        [
+            [0, 8, 2, 10],
+            [12, 4, 14, 6],
+            [3, 11, 1, 9],
+            [15, 7, 13, 5],
+        ],
+        dtype=np.float32,
+    )
+    / 16.0
+) - 0.46875
+
+
+@dataclass(frozen=True)
+class ConversionConfig:
+    """Deterministic parameters for converting any image into crisp 1px=1px True Pixel Art."""
+
+    preset: str = "sprite"
+    target_cols: int | None = None
+    target_rows: int | None = None
+    fit_canvas: tuple[int, int] | None = None  # Exact output canvas (W, H) preserving 100% square pixels
+    anchor: str = "center"  # center | bottom-center | top-center | left-center | right-center | top-left | bottom-left | bottom-right
+    max_colors: int = 24
+    core_fraction: float = 0.52  # Sample inner 52% of each grid cell (zero boundary blur)
+    outline_boost: bool = True  # Preserve crisp 1px dark outlines (disable for lineless / tile / scene / photo)
+    outline_dark_luma: float = 68.0
+    outline_ratio_threshold: float = 0.28
+    remove_background: bool = True
+    bg_tolerance_lab: float = 26.0
+    bg_color_rgb: tuple[int, int, int] | None = None  # None -> auto-detect from corners/border
+    chroma_key_global: bool = True  # Clear enclosed holes when background is saturated chroma-key or explicit bg_color_rgb
+    despill: bool = True  # Neutralize chroma-key JPEG edge halos automatically
+    dither: str = "none"  # none | bayer2 | bayer4
+    clean_orphans: bool = True
+    lock_palette: Sequence[str] | None = None
+    auto_trim_source: bool = False
+    crop_to_content: bool = True
+    content_padding: int = 1
+    min_cell: float = 3.0
+    max_cell: float = 72.0
+
+
+@dataclass
+class ConversionResult:
+    """Converted true-pixel RGBA image plus grid, palette & aspect-matched reference diagnostics."""
+
+    image: Image.Image  # True 1px=1px RGBA image
+    grid: DetectedGrid
+    palette_hex: list[str] = field(default_factory=list)
+    opaque_pixels: int = 0
+    reference_crop: Image.Image | None = None
+    despilled_pixels: int = 0
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    h = hex_color.strip().lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    """Vectorized sRGB [0..255] -> CIELAB (D65) conversion for perceptual color matching."""
+    arr = np.asarray(rgb, dtype=np.float32) / 255.0
+    lin = np.where(arr <= 0.04045, arr / 12.92, ((arr + 0.055) / 1.055) ** 2.4)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    eps = 216.0 / 24389.0
+    kappa = 24389.0 / 27.0
+    fx = np.where(x > eps, np.cbrt(np.maximum(x, 0.0)), (kappa * x + 16.0) / 116.0)
+    fy = np.where(y > eps, np.cbrt(np.maximum(y, 0.0)), (kappa * y + 16.0) / 116.0)
+    fz = np.where(z > eps, np.cbrt(np.maximum(z, 0.0)), (kappa * z + 16.0) / 116.0)
+
+    L = 116.0 * fy - 16.0
+    a = 500.0 * (fx - fy)
+    b_ch = 200.0 * (fy - fz)
+    return np.stack([L, a, b_ch], axis=-1)
+
+
+def _infer_corner_bg_rgb(arr: np.ndarray) -> tuple[int, int, int]:
+    h, w, _ = arr.shape
+    corners = np.array(
+        [arr[0, 0], arr[0, w - 1], arr[h - 1, 0], arr[h - 1, w - 1]],
+        dtype=np.float32,
+    )
+    med = np.median(corners, axis=0)
+    return int(round(med[0])), int(round(med[1])), int(round(med[2]))
+
+
+def _is_saturated_chroma_bg(rgb: tuple[int, int, int]) -> bool:
+    """Detect intentional chroma-key backgrounds like #FF00FF magenta, #00FF00 green, or #00FFFF cyan."""
+    r, g, b = rgb
+    return (max(r, g, b) - min(r, g, b)) >= 120
+
+
+def _sample_cell_color(
+    cell_rgb: np.ndarray,
+    *,
+    core_fraction: float,
+    outline_boost: bool,
+    outline_dark_luma: float,
+    outline_ratio_threshold: float,
+) -> tuple[int, int, int]:
+    """Pick ONE crisp representative RGB for a single pixel cell without blurry RGB averaging."""
+    ch, cw, _ = cell_rgb.shape
+    if ch == 0 or cw == 0:
+        return (0, 0, 0)
+
+    if outline_boost:
+        flat_all = cell_rgb.reshape(-1, 3).astype(np.float32)
+        luma_all = 0.299 * flat_all[:, 0] + 0.587 * flat_all[:, 1] + 0.114 * flat_all[:, 2]
+        dark_mask = luma_all <= outline_dark_luma
+        if float(dark_mask.mean()) >= outline_ratio_threshold:
+            dark_px = flat_all[dark_mask]
+            med = np.median(dark_px, axis=0)
+            dists = np.sum((dark_px - med) ** 2, axis=1)
+            chosen = dark_px[int(np.argmin(dists))]
+            return int(chosen[0]), int(chosen[1]), int(chosen[2])
+
+    pad_y = max(0, int(round(ch * (1.0 - core_fraction) * 0.5)))
+    pad_x = max(0, int(round(cw * (1.0 - core_fraction) * 0.5)))
+    core = cell_rgb[pad_y : max(pad_y + 1, ch - pad_y), pad_x : max(pad_x + 1, cw - pad_x)]
+    flat = core.reshape(-1, 3)
+
+    binned = (flat >> 3).astype(np.int32)
+    keys = (binned[:, 0] << 10) | (binned[:, 1] << 5) | binned[:, 2]
+    uniq, counts = np.unique(keys, return_counts=True)
+    top_key = uniq[int(np.argmax(counts))]
+    cluster = flat[keys == top_key].astype(np.float32)
+    med = np.median(cluster, axis=0)
+    dists = np.sum((cluster - med) ** 2, axis=1)
+    best = cluster[int(np.argmin(dists))]
+    return int(best[0]), int(best[1]), int(best[2])
+
+
+def _flood_fill_remove_background(
+    rgb_grid: np.ndarray,
+    *,
+    tolerance_lab: float,
+    explicit_bg_rgb: tuple[int, int, int] | None = None,
+) -> tuple[np.ndarray, tuple[int, int, int]]:
+    """Border-seeded CIELAB flood-fill producing crisp 100% binary alpha (0 or 255) plus detected bg RGB."""
+    rows, cols, _ = rgb_grid.shape
+    lab_grid = rgb_to_lab(rgb_grid)
+
+    if explicit_bg_rgb is not None:
+        detected_bg = explicit_bg_rgb
+        seed_colors = [rgb_to_lab(np.array(explicit_bg_rgb, dtype=np.float32))]
+    else:
+        border_pts = np.concatenate(
+            [rgb_grid[0, :], rgb_grid[-1, :], rgb_grid[:, 0], rgb_grid[:, -1]],
+            axis=0,
+        )
+        binned = (border_pts >> 4).astype(np.int32)
+        keys = (binned[:, 0] << 8) | (binned[:, 1] << 4) | binned[:, 2]
+        uniq, counts = np.unique(keys, return_counts=True)
+        order = np.argsort(-counts)
+        seed_colors = []
+        primary_rgb = None
+        total_border = len(border_pts)
+        for idx in order[:2]:
+            if counts[idx] >= max(2, int(total_border * 0.12)):
+                cluster = border_pts[keys == uniq[idx]]
+                med_rgb = np.median(cluster, axis=0)
+                if primary_rgb is None:
+                    primary_rgb = (int(round(med_rgb[0])), int(round(med_rgb[1])), int(round(med_rgb[2])))
+                seed_colors.append(rgb_to_lab(med_rgb))
+        if not seed_colors:
+            med_rgb = np.median(border_pts, axis=0)
+            primary_rgb = (int(round(med_rgb[0])), int(round(med_rgb[1])), int(round(med_rgb[2])))
+            seed_colors = [rgb_to_lab(med_rgb)]
+        detected_bg = primary_rgb or _infer_corner_bg_rgb(rgb_grid)
+
+    bg_mask = np.zeros((rows, cols), dtype=bool)
+    visited = np.zeros((rows, cols), dtype=bool)
+    q: deque[tuple[int, int]] = deque()
+
+    def _matches_bg(r: int, c: int) -> bool:
+        px_lab = lab_grid[r, c]
+        for s_lab in seed_colors:
+            if float(np.linalg.norm(px_lab - s_lab)) <= tolerance_lab:
+                return True
+        return False
+
+    for c in range(cols):
+        for r in (0, rows - 1):
+            if not visited[r, c] and _matches_bg(r, c):
+                visited[r, c] = True
+                bg_mask[r, c] = True
+                q.append((r, c))
+    for r in range(rows):
+        for c in (0, cols - 1):
+            if not visited[r, c] and _matches_bg(r, c):
+                visited[r, c] = True
+                bg_mask[r, c] = True
+                q.append((r, c))
+
+    while q:
+        r, c = q.popleft()
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < cols and not visited[nr, nc]:
+                visited[nr, nc] = True
+                if _matches_bg(nr, nc):
+                    bg_mask[nr, nc] = True
+                    q.append((nr, nc))
+
+    return np.where(bg_mask, 0, 255).astype(np.uint8), detected_bg
+
+
+def _despill_chroma_fringe(
+    rgb_grid: np.ndarray,
+    alpha_grid: np.ndarray,
+    bg_rgb: tuple[int, int, int],
+) -> tuple[np.ndarray, int]:
+    """
+    Automatically neutralize 1px chroma-key JPEG fringe halos on silhouette pixels
+    directly adjacent to transparent space, without touching interior artwork colors!
+    """
+    if not _is_saturated_chroma_bg(bg_rgb):
+        return rgb_grid, 0
+
+    br, bg_g, bb = bg_rgb
+    is_magenta = br >= 170 and bb >= 170 and bg_g <= 95
+    is_green = bg_g >= 170 and br <= 95 and bb <= 95
+    is_cyan = bg_g >= 170 and bb >= 170 and br <= 95
+    if not (is_magenta or is_green or is_cyan):
+        return rgb_grid, 0
+
+    rows, cols, _ = rgb_grid.shape
+    out = rgb_grid.copy()
+    bg_lab = rgb_to_lab(np.array(bg_rgb, dtype=np.float32))
+    lab_grid = rgb_to_lab(rgb_grid.astype(np.float32))
+
+    # Build 1px outer-ring mask (opaque pixels touching at least one transparent 8-neighbor)
+    transparent = alpha_grid == 0
+    padded_t = np.pad(transparent, 1, mode="constant", constant_values=True)
+    touches_bg = np.zeros((rows, cols), dtype=bool)
+    for dr in (0, 1, 2):
+        for dc in (0, 1, 2):
+            if dr == 1 and dc == 1:
+                continue
+            touches_bg |= padded_t[dr : dr + rows, dc : dc + cols]
+    ring = (alpha_grid > 0) & touches_bg
+
+    def _is_contaminated(r: int, c: int) -> bool:
+        pr, pg, pb = int(rgb_grid[r, c, 0]), int(rgb_grid[r, c, 1]), int(rgb_grid[r, c, 2])
+        luma = 0.299 * pr + 0.587 * pg + 0.114 * pb
+        d_bg = float(np.linalg.norm(lab_grid[r, c] - bg_lab))
+        if is_magenta:
+            # Dark purple-maroon outline tint OR vivid mid-magenta spill (protects bright pastel pinks!)
+            return (d_bg < 64.0 and (min(pr, pb) - pg) >= 22) or (
+                luma < 96.0 and pr > pg + 14 and pb > pg + 10 and (pb - pg) >= 12
+            )
+        if is_green:
+            return (d_bg < 64.0 and (pg - max(pr, pb)) >= 24) or (luma < 96.0 and pg > max(pr, pb) + 18)
+        if is_cyan:
+            return (d_bg < 64.0 and (min(pg, pb) - pr) >= 24) or (luma < 96.0 and min(pg, pb) > pr + 18)
+        return False
+
+    contaminated = np.zeros((rows, cols), dtype=bool)
+    ys, xs = np.where(ring)
+    for r, c in zip(ys.tolist(), xs.tolist()):
+        if _is_contaminated(r, c):
+            contaminated[r, c] = True
+
+    despilled = 0
+    cy, cx = np.where(contaminated)
+    for r, c in zip(cy.tolist(), cx.tolist()):
+        pr, pg, pb = int(rgb_grid[r, c, 0]), int(rgb_grid[r, c, 1]), int(rgb_grid[r, c, 2])
+        pluma = 0.299 * pr + 0.587 * pg + 0.114 * pb
+        clean_neighbors: list[tuple[float, np.ndarray]] = []
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                if dr == 0 and dc == 0:
+                    continue
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < rows and 0 <= nc < cols and alpha_grid[nr, nc] > 0 and not contaminated[nr, nc]:
+                    nbr = rgb_grid[nr, nc]
+                    nluma = 0.299 * float(nbr[0]) + 0.587 * float(nbr[1]) + 0.114 * float(nbr[2])
+                    clean_neighbors.append((abs(nluma - pluma), nbr))
+        if clean_neighbors:
+            clean_neighbors.sort(key=lambda item: item[0])
+            out[r, c] = clean_neighbors[0][1]
+        else:
+            # Pure channel despill fallback if isolated
+            if is_magenta:
+                out[r, c] = (min(pr, pg + 12), pg, min(pb, pg + 8))
+            elif is_green:
+                out[r, c] = (pr, min(pg, max(pr, pb)), pb)
+            elif is_cyan:
+                out[r, c] = (pr, min(pg, pr + 10), min(pb, pr + 10))
+        despilled += 1
+
+    return out, despilled
+
+
+def _build_adaptive_palette(opaque_rgb: np.ndarray, max_colors: int) -> np.ndarray:
+    """Hybrid Frequency + CIELAB Farthest-Point Sampling + Weighted K-Means snapped to observed medoids."""
+    uniq_rgb, uniq_counts = np.unique(opaque_rgb, axis=0, return_counts=True)
+    k = max(2, int(max_colors))
+    if len(uniq_rgb) <= k:
+        return uniq_rgb.astype(np.float32)
+
+    uniq_lab = rgb_to_lab(uniq_rgb.astype(np.float32))
+    freq_order = np.argsort(-uniq_counts)
+    chosen_indices: list[int] = [int(freq_order[0])]
+    freq_budget = max(2, int(round(k * 0.40)))
+    for idx in freq_order[1:]:
+        if len(chosen_indices) >= freq_budget:
+            break
+        cand_lab = uniq_lab[int(idx)]
+        min_d = min(float(np.linalg.norm(cand_lab - uniq_lab[c])) for c in chosen_indices)
+        if min_d >= 8.0:
+            chosen_indices.append(int(idx))
+
+    weights = np.log1p(uniq_counts.astype(np.float32))
+    min_support = 2 if int(np.sum(uniq_counts >= 2)) >= k else 1
+    eligible_mask = uniq_counts >= min_support
+
+    min_dists = np.min(
+        np.linalg.norm(uniq_lab[:, None, :] - uniq_lab[chosen_indices][None, :, :], axis=-1),
+        axis=1,
+    )
+    while len(chosen_indices) < k:
+        scores = np.where(eligible_mask, min_dists * (0.65 + 0.35 * (weights / (weights.max() + 1e-6))), -1.0)
+        scores[chosen_indices] = -1.0
+        nxt = int(np.argmax(scores))
+        if scores[nxt] <= 0:
+            scores_any = min_dists.copy()
+            scores_any[chosen_indices] = -1.0
+            nxt = int(np.argmax(scores_any))
+        chosen_indices.append(nxt)
+        new_d = np.linalg.norm(uniq_lab - uniq_lab[nxt], axis=-1)
+        min_dists = np.minimum(min_dists, new_d)
+
+    centers_lab = uniq_lab[chosen_indices].copy()
+    counts_f = uniq_counts.astype(np.float32)
+    for _ in range(5):
+        dists = np.linalg.norm(uniq_lab[:, None, :] - centers_lab[None, :, :], axis=-1)
+        assign = np.argmin(dists, axis=1)
+        for ci in range(len(centers_lab)):
+            members = assign == ci
+            if np.any(members):
+                w_m = counts_f[members][:, None]
+                centers_lab[ci] = (uniq_lab[members] * w_m).sum(axis=0) / w_m.sum()
+
+    pal_rgb_list: list[np.ndarray] = []
+    for ci in range(len(centers_lab)):
+        d_to_c = np.linalg.norm(uniq_lab - centers_lab[ci], axis=-1)
+        pal_rgb_list.append(uniq_rgb[int(np.argmin(d_to_c))])
+    return np.array(pal_rgb_list, dtype=np.float32)
+
+
+def _quantize_opaque_lab(
+    rgb_grid: np.ndarray,
+    alpha_grid: np.ndarray,
+    *,
+    max_colors: int,
+    lock_palette: Sequence[str] | None = None,
+    dither: str = "none",
+) -> np.ndarray:
+    """Snap all opaque pixels to either a locked palette or an accent-preserving CIELAB palette (+ optional Bayer dither)."""
+    out = rgb_grid.copy()
+    opaque_mask = alpha_grid > 0
+    if not np.any(opaque_mask):
+        return out
+
+    if lock_palette:
+        pal_rgb = np.array([_hex_to_rgb(h) for h in lock_palette], dtype=np.float32)
+    else:
+        pal_rgb = _build_adaptive_palette(out[opaque_mask], max_colors=max_colors)
+
+    dither_mode = (dither or "none").strip().lower()
+    work_rgb = out.astype(np.float32)
+    if dither_mode in ("bayer2", "bayer4"):
+        mat = _BAYER2 if dither_mode == "bayer2" else _BAYER4
+        rows, cols, _ = work_rgb.shape
+        tiled = np.tile(mat, (rows // mat.shape[0] + 1, cols // mat.shape[1] + 1))[:rows, :cols]
+        # Stronger dither for ultra-compact palettes (e.g. 4-color Game Boy), subtler for 32+ color palettes
+        strength = float(np.clip(56.0 / np.sqrt(max(2, len(pal_rgb))), 10.0, 32.0))
+        work_rgb = np.clip(work_rgb + tiled[:, :, None] * strength, 0.0, 255.0)
+
+    pal_lab = rgb_to_lab(pal_rgb)
+    px_lab = rgb_to_lab(work_rgb[opaque_mask])
+
+    # Detect monochrome / single-hue tonal ramps (e.g. 4-color DMG Game Boy green):
+    # Match on normalized luminance (L*) so white/bright tones map cleanly to the lightest ramp stop!
+    is_tonal_ramp = False
+    if lock_palette is not None and 2 <= len(pal_rgb) <= 6:
+        l_span = float(pal_lab[:, 0].max() - pal_lab[:, 0].min())
+        # Check if palette colors span a wide luminance range with single tonal family (like DMG green / sepia / 1-bit)
+        hue_angles = np.arctan2(pal_lab[:, 2], pal_lab[:, 1])
+        chroma = np.hypot(pal_lab[:, 1], pal_lab[:, 2])
+        sat_angles = hue_angles[chroma > 10.0]
+        if l_span >= 35.0 and (
+            len(sat_angles) <= 1
+            or float(np.abs(np.angle(np.exp(1j * (sat_angles - sat_angles[0])))).max()) < 0.75
+        ):
+            is_tonal_ramp = True
+
+    if is_tonal_ramp:
+        # Sort palette stops dark -> light and map pixel luminance across full 0..100 L* range
+        order = np.argsort(pal_lab[:, 0])
+        sorted_pal = pal_rgb[order]
+        stops = np.linspace(0.0, 100.0, len(sorted_pal), dtype=np.float32)
+        px_l = px_lab[:, 0]
+        dists = np.abs(px_l[:, None] - stops[None, :])
+        nearest = np.argmin(dists, axis=1)
+        out[opaque_mask] = sorted_pal[nearest].astype(np.uint8)
+        return out
+
+    dists = np.linalg.norm(px_lab[:, None, :] - pal_lab[None, :, :], axis=-1)
+    nearest = np.argmin(dists, axis=1)
+    out[opaque_mask] = pal_rgb[nearest].astype(np.uint8)
+    return out
+
+
+def _clean_orphan_pixels(rgb_grid: np.ndarray, alpha_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Remove 1px completely isolated floating specks in transparent space."""
+    rows, cols = alpha_grid.shape
+    new_alpha = alpha_grid.copy()
+    for r in range(rows):
+        for c in range(cols):
+            if alpha_grid[r, c] == 0:
+                continue
+            neighbors = 0
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < rows and 0 <= nc < cols and alpha_grid[nr, nc] > 0:
+                        neighbors += 1
+            if neighbors == 0:
+                new_alpha[r, c] = 0
+    return rgb_grid, new_alpha
+
+
+def _trim_source_margins(
+    src_rgb_arr: np.ndarray,
+    *,
+    tolerance_lab: float,
+    explicit_bg_rgb: tuple[int, int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Detect tight foreground bounding box (x0, y0, x1, y1) on high-res source before grid sampling."""
+    h, w, _ = src_rgb_arr.shape
+    if h < 8 or w < 8:
+        return (0, 0, w, h)
+    bg_rgb = np.array(explicit_bg_rgb if explicit_bg_rgb is not None else _infer_corner_bg_rgb(src_rgb_arr), dtype=np.float32)
+    bg_lab = rgb_to_lab(bg_rgb)
+    step = max(1, min(h, w) // 256)
+    coarse = src_rgb_arr[::step, ::step]
+    dists = np.linalg.norm(rgb_to_lab(coarse) - bg_lab, axis=-1)
+    fg = dists > max(12.0, tolerance_lab)
+    if not np.any(fg):
+        return (0, 0, w, h)
+    ys, xs = np.where(fg)
+    pad = max(2, step * 2)
+    x0 = max(0, int(xs.min()) * step - pad)
+    y0 = max(0, int(ys.min()) * step - pad)
+    x1 = min(w, (int(xs.max()) + 1) * step + pad)
+    y1 = min(h, (int(ys.max()) + 1) * step + pad)
+    return (x0, y0, x1, y1)
+
+
+def _center_crop_aspect(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Center-crop a full-bleed source image to match target aspect ratio without stretching."""
+    w, h = img.size
+    target_ratio = target_w / float(max(1, target_h))
+    src_ratio = w / float(max(1, h))
+    if abs(src_ratio - target_ratio) < 1e-3:
+        return img
+    if src_ratio > target_ratio:
+        new_w = max(1, int(round(h * target_ratio)))
+        x0 = (w - new_w) // 2
+        return img.crop((x0, 0, x0 + new_w, h))
+    new_h = max(1, int(round(w / target_ratio)))
+    y0 = (h - new_h) // 2
+    return img.crop((0, y0, w, y0 + new_h))
+
+
+def _place_on_canvas(sprite: Image.Image, canvas_w: int, canvas_h: int, *, anchor: str, pad: int) -> Image.Image:
+    """Place a square-pixel sprite onto an exact (canvas_w, canvas_h) transparent RGBA canvas using `anchor`."""
+    sw, sh = sprite.size
+    canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    anc = (anchor or "center").strip().lower()
+
+    if "left" in anc:
+        dx = min(pad, max(0, canvas_w - sw))
+    elif "right" in anc:
+        dx = max(0, canvas_w - sw - pad)
+    else:
+        dx = (canvas_w - sw) // 2
+
+    if "top" in anc:
+        dy = min(pad, max(0, canvas_h - sh))
+    elif "bottom" in anc:
+        dy = max(0, canvas_h - sh - pad)
+    else:
+        dy = (canvas_h - sh) // 2
+
+    canvas.alpha_composite(sprite, (dx, dy))
+    return canvas
+
+
+def convert_to_true_pixel_art(
+    source: Image.Image,
+    config: ConversionConfig | None = None,
+) -> ConversionResult:
+    """
+    Convert any image (AI pixel art, lineless art, seamless tiles, landscapes, or photos)
+    into a razor-sharp 1px=1px True Pixel Art RGBA PNG.
+    """
+    cfg = config or ConversionConfig()
+    src_rgba = source.convert("RGBA")
+    src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
+    src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
+    has_existing_alpha = bool(np.any(src_alpha_arr < 250))
+
+    fit_canvas = cfg.fit_canvas
+    target_cols = cfg.target_cols
+    target_rows = cfg.target_rows
+
+    # Handle exact `--fit WxH` mode cleanly BEFORE sampling
+    if fit_canvas is not None:
+        cw, ch = int(fit_canvas[0]), int(fit_canvas[1])
+        if cfg.remove_background and not has_existing_alpha:
+            box = _trim_source_margins(
+                src_rgb_arr,
+                tolerance_lab=cfg.bg_tolerance_lab,
+                explicit_bg_rgb=cfg.bg_color_rgb,
+            )
+            src_rgba = src_rgba.crop(box)
+            src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
+            src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
+            pad = cfg.content_padding if min(cw, ch) >= 2 * cfg.content_padding + 6 else 0
+            avail_w = max(1, cw - 2 * pad)
+            avail_h = max(1, ch - 2 * pad)
+            bw, bh = src_rgba.size
+            scale = min(avail_w / float(max(1, bw)), avail_h / float(max(1, bh)))
+            target_cols = max(1, min(avail_w, int(round(bw * scale))))
+            target_rows = max(1, min(avail_h, int(round(bh * scale))))
+        elif cfg.remove_background and has_existing_alpha:
+            ys, xs = np.where(src_alpha_arr >= 128)
+            if len(xs) > 0:
+                src_rgba = src_rgba.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+                src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
+                src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
+            pad = cfg.content_padding if min(cw, ch) >= 2 * cfg.content_padding + 6 else 0
+            avail_w = max(1, cw - 2 * pad)
+            avail_h = max(1, ch - 2 * pad)
+            bw, bh = src_rgba.size
+            scale = min(avail_w / float(max(1, bw)), avail_h / float(max(1, bh)))
+            target_cols = max(1, min(avail_w, int(round(bw * scale))))
+            target_rows = max(1, min(avail_h, int(round(bh * scale))))
+        else:
+            # Full-bleed (tile / scene / photo): center-crop to exact target aspect ratio so pixels stay 100% square!
+            src_rgba = _center_crop_aspect(src_rgba, cw, ch)
+            src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
+            src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
+            target_cols, target_rows = cw, ch
+    elif cfg.auto_trim_source and not has_existing_alpha:
+        box = _trim_source_margins(
+            src_rgb_arr,
+            tolerance_lab=cfg.bg_tolerance_lab,
+            explicit_bg_rgb=cfg.bg_color_rgb,
+        )
+        src_rgba = src_rgba.crop(box)
+        src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
+        src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
+
+    h, w, _ = src_rgb_arr.shape
+
+    # Single-side proportional sizing support (-W alone or -H alone never silently ignored!)
+    if target_cols and not target_rows:
+        target_rows = max(1, int(round(target_cols * h / float(max(1, w)))))
+    elif target_rows and not target_cols:
+        target_cols = max(1, int(round(target_rows * w / float(max(1, h)))))
+
+    if target_cols and target_rows:
+        grid = optimize_grid_phase(
+            src_rgba,
+            target_cols=target_cols,
+            target_rows=target_rows,
+        )
+    else:
+        grid = detect_pixel_grid(src_rgba, min_cell=cfg.min_cell, max_cell=cfg.max_cell)
+
+    out_rgb = np.zeros((grid.rows, grid.cols, 3), dtype=np.uint8)
+    out_alpha = np.full((grid.rows, grid.cols), 255, dtype=np.uint8)
+
+    for r in range(grid.rows):
+        y0 = max(0, int(round(grid.offset_y + r * grid.cell_h)))
+        y1 = min(h, max(y0 + 1, int(round(grid.offset_y + (r + 1) * grid.cell_h))))
+        for c in range(grid.cols):
+            x0 = max(0, int(round(grid.offset_x + c * grid.cell_w)))
+            x1 = min(w, max(x0 + 1, int(round(grid.offset_x + (c + 1) * grid.cell_w))))
+            if has_existing_alpha:
+                cell_a = src_alpha_arr[y0:y1, x0:x1]
+                if float((cell_a >= 128).mean()) < 0.45:
+                    out_alpha[r, c] = 0
+                    continue
+            out_rgb[r, c] = _sample_cell_color(
+                src_rgb_arr[y0:y1, x0:x1],
+                core_fraction=cfg.core_fraction,
+                outline_boost=cfg.outline_boost,
+                outline_dark_luma=cfg.outline_dark_luma,
+                outline_ratio_threshold=cfg.outline_ratio_threshold,
+            )
+
+    detected_bg: tuple[int, int, int] | None = cfg.bg_color_rgb
+    despilled_count = 0
+    if cfg.remove_background and not has_existing_alpha:
+        out_alpha, detected_bg = _flood_fill_remove_background(
+            out_rgb,
+            tolerance_lab=cfg.bg_tolerance_lab,
+            explicit_bg_rgb=cfg.bg_color_rgb,
+        )
+        # Global enclosed-hole chroma cutout whenever chroma_key_global=True and bg is explicit OR saturated chroma!
+        if cfg.chroma_key_global and detected_bg is not None and (
+            cfg.bg_color_rgb is not None or _is_saturated_chroma_bg(detected_bg)
+        ):
+            key_lab = rgb_to_lab(np.array(detected_bg, dtype=np.float32))
+            dists_key = np.linalg.norm(rgb_to_lab(out_rgb) - key_lab, axis=-1)
+            out_alpha = np.where(dists_key <= cfg.bg_tolerance_lab, 0, out_alpha).astype(np.uint8)
+
+        if cfg.despill and detected_bg is not None:
+            out_rgb, despilled_count = _despill_chroma_fringe(out_rgb, out_alpha, detected_bg)
+
+    if cfg.clean_orphans and cfg.remove_background:
+        out_rgb, out_alpha = _clean_orphan_pixels(out_rgb, out_alpha)
+
+    out_rgb = _quantize_opaque_lab(
+        out_rgb,
+        out_alpha,
+        max_colors=cfg.max_colors,
+        lock_palette=cfg.lock_palette,
+        dither=cfg.dither,
+    )
+
+    rgba = np.dstack([out_rgb, out_alpha])
+    rgba[out_alpha == 0] = (0, 0, 0, 0)
+
+    ref_crop = src_rgba
+    if fit_canvas is not None and cfg.remove_background:
+        cw, ch = int(fit_canvas[0]), int(fit_canvas[1])
+        # Trim any leftover empty rows/cols before placing cleanly onto exact (cw, ch) canvas
+        if np.any(out_alpha > 0):
+            ys, xs = np.where(out_alpha > 0)
+            r0, r1 = int(ys.min()), int(ys.max()) + 1
+            c0, c1 = int(xs.min()), int(xs.max()) + 1
+            trimmed_sprite = Image.fromarray(rgba[r0:r1, c0:c1], mode="RGBA")
+        else:
+            trimmed_sprite = Image.fromarray(rgba, mode="RGBA")
+        pad = cfg.content_padding if min(cw, ch) >= 2 * cfg.content_padding + 6 else 0
+        final_img = _place_on_canvas(trimmed_sprite, cw, ch, anchor=cfg.anchor, pad=pad)
+    else:
+        if cfg.crop_to_content and cfg.remove_background and np.any(out_alpha > 0):
+            ys, xs = np.where(out_alpha > 0)
+            pad = max(0, int(cfg.content_padding))
+            r0 = max(0, int(ys.min()) - pad)
+            r1 = min(grid.rows, int(ys.max()) + 1 + pad)
+            c0 = max(0, int(xs.min()) - pad)
+            c1 = min(grid.cols, int(xs.max()) + 1 + pad)
+            rgba = rgba[r0:r1, c0:c1]
+            rx0 = max(0, int(round(grid.offset_x + c0 * grid.cell_w)))
+            ry0 = max(0, int(round(grid.offset_y + r0 * grid.cell_h)))
+            rx1 = min(w, max(rx0 + 1, int(round(grid.offset_x + c1 * grid.cell_w))))
+            ry1 = min(h, max(ry0 + 1, int(round(grid.offset_y + r1 * grid.cell_h))))
+            ref_crop = src_rgba.crop((rx0, ry0, rx1, ry1))
+        final_img = Image.fromarray(rgba, mode="RGBA")
+
+    final_arr = np.asarray(final_img)
+    opaque_px = final_arr[final_arr[:, :, 3] > 0][:, :3]
+    uniq = np.unique(opaque_px, axis=0) if len(opaque_px) else np.empty((0, 3), dtype=np.uint8)
+    palette_hex = sorted(_rgb_to_hex((int(p[0]), int(p[1]), int(p[2]))) for p in uniq)
+
+    return ConversionResult(
+        image=final_img,
+        grid=grid,
+        palette_hex=palette_hex,
+        opaque_pixels=int(len(opaque_px)),
+        reference_crop=ref_crop,
+        despilled_pixels=despilled_count,
+    )
