@@ -61,16 +61,20 @@ Copy or install this repository into your Antigravity plugins directory (`~/.gem
 agy plugin install https://github.com/SaChiaChe/pixelforge-plugin
 ```
 
-### Python Dependencies (Zero Setup with `uv` or `pip`)
+### Python Runtime (Zero Manual Setup!)
+
+`run.py` ships with **PEP 723 inline metadata** AND **automatic isolated cache-venv bootstrapping** (immune to macOS/Linux PEP 668 `externally-managed-environment` and Windows global `pip` conflicts):
 
 ```bash
-# Check environment & active config
-python3 skills/pixelforge/scripts/run.py doctor
+# Option A: Zero-setup with uv (any OS)
+uv run skills/pixelforge/scripts/run.py doctor
 
-# Or run zero-setup with uv
-uv run --with pillow --with numpy skills/pixelforge/scripts/run.py doctor
+# Option B: Plain Python 3.10+ (auto-bootstraps isolated cache venv on first convert)
+# Windows: use `python` | macOS / Linux: use `python3`
+python skills/pixelforge/scripts/run.py doctor
+python skills/pixelforge/scripts/run.py setup   # optional one-time pre-warm
 
-# Or install locally as `pixelforge` CLI
+# Option C: Install locally as `pixelforge` CLI
 pip install -e .
 ```
 
@@ -81,20 +85,20 @@ pip install -e .
 PixelForge works out-of-the-box with neutral general defaults (`preset: "sprite"`, `palette: "auto"`, `max_colors: 24`, `despill: true`). To customize defaults for your user account (`~/.pixelforge.json`) or a specific game repository (`./pixelforge.json`), run:
 
 ```bash
-python3 skills/pixelforge/scripts/run.py init-config -o pixelforge.json
+python skills/pixelforge/scripts/run.py init-config -o pixelforge.json
 ```
 
 ```json
 {
   "preset": "sprite",
   "palette": "endesga32",
-  "max_colors": 24,
+  "max_colors": null,
   "fit": "32x32",
   "anchor": "bottom-center",
-  "dither": "none",
-  "despill": true,
+  "dither": null,
+  "despill": null,
   "scale_preview": 8,
-  "export_critic_sheet": true
+  "export_critic_sheet": false
 }
 ```
 

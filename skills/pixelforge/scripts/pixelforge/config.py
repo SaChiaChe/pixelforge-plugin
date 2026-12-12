@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -82,30 +82,31 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-# General defaults — neutral, balanced, and overrideable via pixelforge.json or CLI flags
+# General defaults — null fields inherit cleanly from whichever --preset is active!
 DEFAULT_SETTINGS: dict[str, Any] = {
     "preset": "sprite",
     "palette": "auto",
     "palette_file": "",
-    "max_colors": 24,
+    "max_colors": None,         # None -> inherit from preset
     "target_width": 0,
     "target_height": 0,
     "fit": "",
     "anchor": "center",
-    "dither": "none",
+    "dither": None,             # None -> inherit from preset (none / bayer2 / bayer4)
     "bg_hex": "",
     "bg_tol": 26.0,
     "chroma_key": True,
-    "despill": True,
+    "despill": None,            # None -> inherit from preset
     "outline_boost": None,      # None -> inherit from preset
     "remove_background": None,  # None -> inherit from preset
     "crop_to_content": None,    # None -> inherit from preset
     "content_padding": None,    # None -> inherit from preset
+    "clean_orphans": None,      # None -> inherit from preset
     "core_fraction": 0.52,
     "outline_luma": 68.0,
     "outline_ratio": 0.28,
     "scale_preview": 0,
-    "export_critic_sheet": True,
+    "export_critic_sheet": False,
     "min_cell": 3.0,
     "max_cell": 72.0,
 }
@@ -188,7 +189,7 @@ def load_resolved_settings(
     3. PIXELFORGE_CONFIG env var
     4. Workspace config (.pixelforge.json / pixelforge.json)
     5. Explicit --config file
-    6. Preset defaults for any unset fields
+    6. Preset defaults for any `null` / unset fields (so `init-config` never breaks other presets!)
     7. Direct CLI overrides (highest priority)
     """
     merged = dict(DEFAULT_SETTINGS)
@@ -200,44 +201,38 @@ def load_resolved_settings(
             raise ValueError(f"Config file {cfg_path} must contain a JSON object")
         for k, v in raw.items():
             if k.startswith("_"):
-                continue  # allow `_comment` documentation keys cleanly
+                continue
             merged[k] = v
         loaded.append(str(cfg_path))
 
-    # Apply preset name override early so preset defaults match the chosen preset
     cli_overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
-    preset_name = str(cli_overrides.get("preset", merged.get("preset", "sprite"))).strip().lower()
+    preset_name = str(cli_overrides.get("preset", merged.get("preset") or "sprite")).strip().lower()
     if preset_name not in PRESETS:
         raise ValueError(f"Unknown preset {preset_name!r}. Valid presets: {', '.join(PRESETS.keys())}")
     merged["preset"] = preset_name
     preset_defaults = PRESETS[preset_name]
 
-    # Fill preset-driven fields ONLY if not explicitly customized in config files
-    for key in ("remove_background", "outline_boost", "crop_to_content", "content_padding"):
-        if merged.get(key) is None:
-            merged[key] = preset_defaults[key]
+    # Fill EVERY preset-driven field whenever the config left it as `null` (inherit)
+    preset_field_map = {
+        "remove_background": "remove_background",
+        "outline_boost": "outline_boost",
+        "crop_to_content": "crop_to_content",
+        "content_padding": "content_padding",
+        "despill": "despill",
+        "dither": "dither",
+        "clean_orphans": "clean_orphans",
+        "max_colors": "max_colors",
+        "outline_luma": "outline_dark_luma",
+        "outline_ratio": "outline_ratio_threshold",
+    }
+    for cfg_key, preset_key in preset_field_map.items():
+        if merged.get(cfg_key) is None and preset_key in preset_defaults:
+            merged[cfg_key] = preset_defaults[preset_key]
 
-    # If user didn't customize max_colors/dither/despill/clean_orphans in config file, adopt preset value
-    # (Track whether user explicitly set keys in loaded files)
-    user_set_keys: set[str] = set()
-    for p_str in loaded:
-        data = json.loads(Path(p_str).read_text(encoding="utf-8-sig"))
-        if isinstance(data, dict):
-            user_set_keys.update(k for k in data.keys() if not k.startswith("_"))
-
-    for key in ("despill", "dither", "clean_orphans", "max_colors", "outline_dark_luma", "outline_ratio_threshold"):
-        if key in preset_defaults and key not in user_set_keys:
-            if key == "outline_dark_luma":
-                merged["outline_luma"] = preset_defaults[key]
-            elif key == "outline_ratio_threshold":
-                merged["outline_ratio"] = preset_defaults[key]
-            else:
-                merged[key] = preset_defaults[key]
-
-    # Apply final CLI overrides
+    # Apply final CLI overrides (highest precedence)
     merged.update(cli_overrides)
 
-    # Photo preset safety fallback: if no explicit size/fit provided, default to 64x64 instead of noisy grid auto-detect
+    # Photo preset safety fallback when no size/fit provided
     if (
         preset_name == "photo"
         and not merged.get("fit")
@@ -250,24 +245,33 @@ def load_resolved_settings(
 
 
 def write_default_config(dest: str | Path, *, preset: str = "sprite", palette: str = "auto") -> Path:
-    """Create a clean, self-documented user-editable `pixelforge.json`."""
+    """Create a clean, self-documented user-editable `pixelforge.json` that respects preset inheritance."""
+    from .palettes import BUILTIN_PALETTES
+
+    pal_norm = (palette or "auto").strip().lower()
+    valid_palettes = {"auto", *BUILTIN_PALETTES.keys()}
+    if pal_norm not in valid_palettes:
+        raise ValueError(f"Unknown palette {palette!r}. Choose from: {', '.join(sorted(valid_palettes))}")
+    if preset not in PRESETS:
+        raise ValueError(f"Unknown preset {preset!r}. Choose from: {', '.join(PRESETS.keys())}")
+
     p = Path(dest)
     p.parent.mkdir(parents=True, exist_ok=True)
     template = {
-        "_comment": "PixelForge customizable defaults. Edit any field; CLI flags always override this file.",
+        "_comment": "PixelForge customizable defaults. Set preset-driven fields to null to inherit cleanly from --preset; CLI flags always override this file.",
         "preset": preset,
-        "palette": palette,
+        "palette": pal_norm,
         "palette_file": "",
-        "max_colors": 24,
+        "max_colors": None,
         "fit": "",
         "anchor": "center",
-        "dither": "none",
+        "dither": None,
         "bg_hex": "",
         "bg_tol": 26.0,
         "chroma_key": True,
-        "despill": True,
+        "despill": None,
         "scale_preview": 4,
-        "export_critic_sheet": True,
+        "export_critic_sheet": False,
     }
     p.write_text(json.dumps(template, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return p

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pixelforge-cli"
-version = "1.0.0"
+version = "1.0.1"
 description = "Universal True Pixel Art conversion, multi-palette locking, sprite-sheet slicing, and AI visual-critic patching toolkit."
 readme = "README.md"
 license = { text = "MIT" }

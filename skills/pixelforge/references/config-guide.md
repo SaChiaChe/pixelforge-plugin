@@ -6,10 +6,10 @@ PixelForge ships with sensible, general defaults (`preset: "sprite"`, `palette: 
 
 ```bash
 # Workspace-level config (affects this project only)
-python3 <SKILL_DIR>/scripts/run.py init-config -o pixelforge.json
+python "<SKILL_DIR>/scripts/run.py" init-config -o pixelforge.json
 
 # Or pre-configure for a PICO-8 game project
-python3 <SKILL_DIR>/scripts/run.py init-config -o pixelforge.json --preset sprite --palette pico8
+python "<SKILL_DIR>/scripts/run.py" init-config -o pixelforge.json --preset sprite --palette pico8
 ```
 
 ## Config Precedence (Lowest -> Highest)
@@ -24,7 +24,7 @@ python3 <SKILL_DIR>/scripts/run.py init-config -o pixelforge.json --preset sprit
 Verify which config files are active anytime with:
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py doctor
+python "<SKILL_DIR>/scripts/run.py" doctor
 ```
 
 ## Example Project `pixelforge.json` (32x32 Cozy RPG)
@@ -33,12 +33,12 @@ python3 <SKILL_DIR>/scripts/run.py doctor
 {
   "preset": "sprite",
   "palette": "endesga32",
-  "max_colors": 32,
+  "max_colors": null,
   "fit": "32x32",
   "anchor": "bottom-center",
-  "dither": "none",
-  "despill": true,
+  "dither": null,
+  "despill": null,
   "scale_preview": 8,
-  "export_critic_sheet": true
+  "export_critic_sheet": false
 }
 ```

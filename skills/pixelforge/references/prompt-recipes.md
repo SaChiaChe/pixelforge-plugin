@@ -1,6 +1,6 @@
 # PixelForge Golden Formula — Prompt Recipes by Asset Type
 
-Use these battle-tested prompts with your image generator (e.g., Nano Banana / `generate_image`) BEFORE running `pixelforge convert` or `pixelforge slice`.
+Use these battle-tested prompts with your image generator (Antigravity's `image-generator` subagent or `generate_image`) BEFORE running `pixelforge convert` or `pixelforge slice`.
 
 > **Golden Rule**: **NEVER** ask the image model to draw visible graph-paper or Aseprite gridlines. Visible gridlines push generative models into crude bead/cross-stitch patterns and destroy authentic pixel-art shading. Always ask for **authentic chunky retro pixel art with NO drawn gridlines** on a **100% flat chroma-key background**.
 

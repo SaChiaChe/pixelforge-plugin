@@ -12,35 +12,50 @@ description: >-
 
 PixelForge turns AI-generated pixel-style artwork, photos, or sprite sheets into **100% genuine `1px=1px` crisp PNGs** — zero sub-pixel blur, zero semi-transparent edge halos, exact requested pixel dimensions, and full palette control.
 
-## Quick Setup & Health Check
+## Quick Setup & Cross-Platform Runner
 
-Run the bundled script [run.py](./scripts/run.py) from any directory (prefer `uv run --with pillow --with numpy` when `uv` is available; otherwise use `python3` / `python`):
+Let `<SKILL_DIR>` be the folder containing this `SKILL.md` file (typically `~/.gemini/config/plugins/pixelforge/skills/pixelforge`). Always quote the script path!
+
+Pick the right Python launcher for the current OS (Python **3.10+** required):
+- **Any OS with `uv` installed (fastest, PEP 723 zero-setup):** `uv run "<SKILL_DIR>/scripts/run.py" ...`
+- **Windows (PowerShell / CMD):** `python "<SKILL_DIR>/scripts/run.py" ...` *(NEVER use `python3` on Windows — it hits the silent Microsoft Store stub exit 9009!)*
+- **macOS / Linux:** `python3 "<SKILL_DIR>/scripts/run.py" ...`
+
+> **Zero-Friction Auto-Bootstrap**: `run.py` automatically creates a private isolated cache venv (outside the read-only plugin directory, immune to PEP 668 `externally-managed-environment`) and installs `pillow` + `numpy` on first `convert`/`patch`/`slice` run! You can also check health or list palettes anytime without installing anything:
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py doctor
-```
+# Health check & active config inspection (always works, even before deps are installed)
+python "<SKILL_DIR>/scripts/run.py" doctor
 
-If dependencies are missing, `run.py` prints the exact `uv run` or `pip install pillow numpy` command.
+# Pre-warm isolated cache venv explicitly (optional; also happens automatically on first convert)
+python "<SKILL_DIR>/scripts/run.py" setup
+
+# List all 8 built-in palettes and 6 style presets
+python "<SKILL_DIR>/scripts/run.py" palettes
+
+# Create a project-local customizable defaults file (pixelforge.json)
+python "<SKILL_DIR>/scripts/run.py" init-config -o pixelforge.json --preset sprite --palette auto
+```
 
 ## Core Workflow (Generate -> Convert -> Visual Critic -> Patch)
 
 ### Step 1: Choose Preset, Size & Palette (Respecting User Config)
 
-Check whether the user has a project `pixelforge.json` (or wants to create one via `init-config`). Otherwise pick the matching `--preset`:
+Check whether the workspace has a `pixelforge.json` (or create one via `init-config`). Otherwise pick the matching `--preset`:
 
 | User Request | `--preset` | Typical Size (`--fit` or `-W/-H`) | Suggested Palette & Dither |
 | :--- | :--- | :--- | :--- |
 | Character, pet, building, prop | `sprite` | `--fit 32x32` / `48x48` / `64x64` / auto | `auto` (24c), `stardew`, `endesga32`, `pico8` |
 | Modern indie / neon / pastel without black outline | `lineless` | `--fit 32x32` / `48x48` / auto | `auto`, `cyberpunk`, `pastel` |
 | Tiny RPG inventory / UI icon | `icon` | `--fit 16x16` or `24x24` | `auto` (12–16c), `pico8`, `nes` |
-| Seamless top-down ground / wall / water tile | `tile` | `--fit 16x16` or `32x32` + `--tile-preview` | `auto` (12–16c), `stardew`, `endesga32` |
+| Seamless top-down ground / wall / water tile | `tile` | `--fit 32x32` or `64x64` + `--tile-preview` | `auto` (12–16c), `stardew`, `endesga32` |
 | Full-bleed landscape / sky / banner | `scene` | `--fit 96x64` / `160x90` | `auto` + `bayer2`, or `gameboy`/`pico8` + `bayer4` |
 | Real photo, selfie avatar, or smooth illustration | `photo` | `--fit 48x48` / `64x64` | `auto` / `gameboy` / `endesga32` + `bayer4` |
 | Multi-frame walk cycle or tileset (`CxR`) | `slice` subcommand | `--cols 4 --rows 1 --frame-size 32x32 --anchor bottom-center` | Shared palette automatically locked to Frame 0 |
 
 ### Step 2: Generate Source Image (When Creating From Scratch)
 
-When generating a source image with an image generator (e.g. Nano Banana / `generate_image`):
+When generating a source image with an image generator (Antigravity's `image-generator` subagent or `generate_image`):
 - Read [prompt-recipes.md](./references/prompt-recipes.md) and apply the **Golden Formula** for the target asset type.
 - **CRITICAL**: **NEVER** ask the image generator to draw visible graph-paper gridlines (visible gridlines degrade artwork quality into crude bead-art). Always use clean, flat solid chroma-key backgrounds (`#FF00FF` neon magenta by default; switch to `#00FF00` neon green if the subject itself contains bright pink/magenta neon!) and bold 1px outlines for `sprite`/`icon` presets.
 
@@ -49,7 +64,7 @@ When generating a source image with an image generator (e.g. Nano Banana / `gene
 Single asset:
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py convert input.png \
+python "<SKILL_DIR>/scripts/run.py" convert input.png \
   -o output.png \
   --preset sprite \
   --fit 32x32 \
@@ -63,10 +78,10 @@ python3 <SKILL_DIR>/scripts/run.py convert input.png \
 Seamless tile (also renders a 3x3 tiling verification image):
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py convert grass_raw.png \
-  -o grass_32.png \
+python "<SKILL_DIR>/scripts/run.py" convert grass_raw.png \
+  -o grass_64.png \
   --preset tile \
-  --fit 32x32 \
+  --fit 64x64 \
   --tile-preview grass_3x3.png \
   --sheet grass_critic.png
 ```
@@ -74,7 +89,7 @@ python3 <SKILL_DIR>/scripts/run.py convert grass_raw.png \
 Multi-frame animation sprite sheet (`4x1` frames, uniform `32x32` aligned feet):
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py slice hero_walk_raw.png \
+python "<SKILL_DIR>/scripts/run.py" slice hero_walk_raw.png \
   --cols 4 --rows 1 \
   --frame-size 32x32 \
   --anchor bottom-center \
@@ -104,7 +119,7 @@ If any tiny pixel detail needs polish (e.g., centering a sign icon, fixing an ey
 ```
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py patch output.png \
+python "<SKILL_DIR>/scripts/run.py" patch output.png \
   --patch-json fix.json \
   --reference input.png \
   --sheet critic_sheet_v2.png \

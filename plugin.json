@@ -1,17 +1,26 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "pixelforge",
   "displayName": "PixelForge",
-  "version": "1.0.0",
-  "description": "Turn AI images, photos, or sprite sheets into razor-sharp 1px=1px true pixel art with adaptive/retro palettes, exact canvas sizing, automatic chroma despill, dithering, and iterative visual patching.",
+  "version": "1.0.1",
+  "description": "Convert AI art, photos, or sprite sheets into crisp 1px=1px true pixel art with retro palettes, dithering, chroma despill, and visual patching.",
   "author": {
     "name": "SaChiaChe",
     "url": "https://github.com/SaChiaChe"
   },
   "homepage": "https://github.com/SaChiaChe/pixelforge-plugin",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/SaChiaChe/pixelforge-plugin"
-  },
+  "repository": "https://github.com/SaChiaChe/pixelforge-plugin",
+  "license": "MIT",
+  "keywords": [
+    "pixel-art",
+    "sprites",
+    "gamedev",
+    "tileset",
+    "retro",
+    "dithering",
+    "gameboy",
+    "pico8"
+  ],
   "logo": "assets/logo.png",
   "suggestedPrompts": [
     "Create a 32x32 16-bit RPG character sprite with transparent background using PixelForge",

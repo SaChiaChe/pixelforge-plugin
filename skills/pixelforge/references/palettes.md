@@ -3,7 +3,7 @@
 Inspect all built-in palettes and presets from the CLI anytime:
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py palettes
+python "<SKILL_DIR>/scripts/run.py" palettes
 ```
 
 ## Built-in Palettes (`--palette <name>`)
@@ -24,7 +24,7 @@ python3 <SKILL_DIR>/scripts/run.py palettes
 Download any palette from [Lospec](https://lospec.com/palette-list) as `.hex` or `.gpl` and pass it via CLI or `pixelforge.json`:
 
 ```bash
-python3 <SKILL_DIR>/scripts/run.py convert input.png \
+python "<SKILL_DIR>/scripts/run.py" convert input.png \
   -o output.png \
   --palette-file ./my_lospec_palette.hex \
   --dither bayer2

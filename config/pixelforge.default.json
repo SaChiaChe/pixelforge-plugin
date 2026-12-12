@@ -1,18 +1,18 @@
 {
-  "_comment": "PixelForge general default configuration. Copy to ~/.pixelforge.json or ./pixelforge.json to customize defaults; CLI flags always take precedence.",
+  "_comment": "PixelForge general default configuration. Set preset-driven fields (max_colors, dither, despill) to null so they inherit cleanly from --preset. Copy to ~/.pixelforge.json or ./pixelforge.json to customize.",
   "preset": "sprite",
   "palette": "auto",
   "palette_file": "",
-  "max_colors": 24,
+  "max_colors": null,
   "target_width": 0,
   "target_height": 0,
   "fit": "",
   "anchor": "center",
-  "dither": "none",
+  "dither": null,
   "bg_hex": "",
   "bg_tol": 26.0,
   "chroma_key": true,
-  "despill": true,
-  "scale_preview": 0,
-  "export_critic_sheet": true
+  "despill": null,
+  "scale_preview": 4,
+  "export_critic_sheet": false
 }

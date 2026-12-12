@@ -1,15 +1,39 @@
 """PixelForge — Universal True Pixel Art conversion, multi-palette, slicing, critique & patching toolkit."""
 from __future__ import annotations
 
-from .config import DEFAULT_SETTINGS, PRESETS, ResolvedSettings, load_resolved_settings, parse_size_spec, write_default_config
-from .critic_sheet import build_critic_sheet, build_tile_preview
-from .grid_detect import DetectedGrid, detect_pixel_grid, optimize_grid_phase
-from .palettes import BUILTIN_PALETTES, PALETTE_DESCRIPTIONS, STARDEW_COZY_PALETTE, load_palette_file, resolve_palette
-from .patcher import apply_pixel_patch
-from .sampler import ConversionConfig, ConversionResult, convert_to_true_pixel_art
-from .slicer import SliceResult, slice_sprite_sheet
+from typing import Any
 
-__version__ = "1.0.0"
+from .config import DEFAULT_SETTINGS, PRESETS, ResolvedSettings, load_resolved_settings, parse_size_spec, write_default_config
+from .palettes import BUILTIN_PALETTES, PALETTE_DESCRIPTIONS, STARDEW_COZY_PALETTE, load_palette_file, resolve_palette
+
+__version__ = "1.0.1"
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ConversionConfig": (".sampler", "ConversionConfig"),
+    "ConversionResult": (".sampler", "ConversionResult"),
+    "DetectedGrid": (".grid_detect", "DetectedGrid"),
+    "SliceResult": (".slicer", "SliceResult"),
+    "apply_pixel_patch": (".patcher", "apply_pixel_patch"),
+    "build_critic_sheet": (".critic_sheet", "build_critic_sheet"),
+    "build_tile_preview": (".critic_sheet", "build_tile_preview"),
+    "convert_to_true_pixel_art": (".sampler", "convert_to_true_pixel_art"),
+    "detect_pixel_grid": (".grid_detect", "detect_pixel_grid"),
+    "optimize_grid_phase": (".grid_detect", "optimize_grid_phase"),
+    "slice_sprite_sheet": (".slicer", "slice_sprite_sheet"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        mod_name, attr_name = _LAZY_EXPORTS[name]
+        import importlib
+
+        mod = importlib.import_module(mod_name, __name__)
+        val = getattr(mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "BUILTIN_PALETTES",

@@ -307,11 +307,18 @@ def test_layered_config_precedence_and_init_config(tmp_path: Path) -> None:
     ws_cfg = write_default_config(ws / "pixelforge.json", preset="tile", palette="pico8")
     assert ws_cfg.exists()
 
-    # Workspace config wins over builtin defaults
+    # Workspace config wins over builtin defaults, WITHOUT breaking other presets via null inheritance!
     r1 = load_resolved_settings(cwd=ws)
     assert r1.values["preset"] == "tile"
     assert r1.values["palette"] == "pico8"
     assert r1.values["remove_background"] is False  # inherited from tile preset!
+    assert r1.values["despill"] is False  # inherited cleanly because init-config wrote null!
+    assert r1.values["max_colors"] == 16  # inherited from tile preset!
+
+    # Switching to --preset photo even when init-config pixelforge.json exists MUST keep bayer4 dithering!
+    r_photo_with_cfg = load_resolved_settings(cwd=ws, overrides={"preset": "photo"})
+    assert r_photo_with_cfg.values["dither"] == "bayer4"
+    assert r_photo_with_cfg.values["fit"] == "64x64"
 
     # Explicit CLI overrides win over workspace config
     r2 = load_resolved_settings(cwd=ws, overrides={"palette": "gameboy", "max_colors": 4})
@@ -397,16 +404,42 @@ def test_cli_end_to_end_doctor_palettes_init_convert_patch_slice(tmp_path: Path)
     assert Path(conv_data["preview"]).exists()
     assert Image.open(conv_data["preview"]).size == (96, 96)
 
-    # 5. patch (including UTF-8 BOM JSON from Windows PowerShell!)
+    # 5. patch (including UTF-8 BOM JSON from Windows PowerShell + --sheet WITHOUT --reference!)
     pj = tmp_path / "fix.json"
     pj.write_bytes(b"\xef\xbb\xbf" + json.dumps({"set": [[0, 0, "#ffffff"]]}).encode("utf-8"))
-    subprocess.run([py, str(RUN_PY), "patch", str(out_path), "--patch-json", str(pj)], check=True)
+    patch_sheet = tmp_path / "patch_only_critic.png"
+    p_proc = subprocess.run(
+        [py, str(RUN_PY), "patch", str(out_path), "--patch-json", str(pj), "--sheet", str(patch_sheet)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    p_data = json.loads(p_proc.stdout)
+    assert p_data["critic_sheet"] == str(patch_sheet) and patch_sheet.exists()
     assert Image.open(out_path).convert("RGBA").getpixel((0, 0)) == (255, 255, 255, 255)
+
+    # 6. export_critic_sheet=true in config auto-generates <stem>_critic.png (unless --no-sheet!)
+    auto_cfg = tmp_path / "auto_sheet.json"
+    auto_cfg.write_text(json.dumps({"export_critic_sheet": True}), encoding="utf-8")
+    out2 = tmp_path / "auto_out.png"
+    c2 = subprocess.run(
+        [py, str(RUN_PY), "convert", str(src_path), "-o", str(out2), "--config", str(auto_cfg), "--fit", "16x16"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    c2_data = json.loads(c2.stdout)
+    assert c2_data["critic_sheet"] and Path(c2_data["critic_sheet"]).exists()
+
+    # 7. init-config rejects invalid palette names cleanly
+    bad_init = subprocess.run([py, str(RUN_PY), "init-config", "-o", str(tmp_path / "bad.json"), "--palette", "nonexistent"], capture_output=True)
+    assert bad_init.returncode != 0
 
 
 def test_plugin_manifest_skill_logo_examples_and_zero_private_leaks() -> None:
-    """Strict Antigravity Plugin-Ready verification gate."""
+    """Strict Antigravity official schema (v1/plugin.json) verification gate."""
     allowed_fields = {
+        "$schema",
         "name",
         "displayName",
         "version",
@@ -414,8 +447,12 @@ def test_plugin_manifest_skill_logo_examples_and_zero_private_leaks() -> None:
         "author",
         "homepage",
         "repository",
+        "license",
+        "keywords",
         "logo",
         "suggestedPrompts",
+        "skills",
+        "extensions",
         "disabled",
     }
     manifest_path = PLUGIN_ROOT / "plugin.json"
@@ -424,6 +461,8 @@ def test_plugin_manifest_skill_logo_examples_and_zero_private_leaks() -> None:
     unknown = set(manifest.keys()) - allowed_fields
     assert not unknown, f"Unknown top-level plugin.json fields: {unknown}"
     assert manifest["name"] == "pixelforge"
+    assert isinstance(manifest.get("repository"), str), "Official schema requires repository to be a string URL"
+    assert len(manifest.get("description", "")) <= 160, "Marketplace recommends 120-160 char description"
     assert len(manifest.get("suggestedPrompts", [])) == 3
     assert all(isinstance(p, str) and p.strip() for p in manifest["suggestedPrompts"])
 

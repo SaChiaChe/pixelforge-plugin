@@ -2,20 +2,17 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
 import platform
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
 from .config import PRESETS, load_resolved_settings, parse_size_spec, write_default_config
-from .critic_sheet import build_critic_sheet, build_tile_preview
 from .palettes import BUILTIN_PALETTES, PALETTE_DESCRIPTIONS, resolve_palette
-from .patcher import apply_pixel_patch
-from .sampler import ConversionConfig, convert_to_true_pixel_art
-from .slicer import slice_sprite_sheet
 
 
 def _parse_rgb_arg(raw_hex: str) -> tuple[int, int, int]:
@@ -25,7 +22,9 @@ def _parse_rgb_arg(raw_hex: str) -> tuple[int, int, int]:
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
-def _build_conversion_config(args: argparse.Namespace) -> tuple[ConversionConfig, dict[str, Any], list[str]]:
+def _build_conversion_config(args: argparse.Namespace):
+    from .sampler import ConversionConfig
+
     overrides: dict[str, Any] = {}
     if getattr(args, "preset", None):
         overrides["preset"] = args.preset
@@ -71,6 +70,8 @@ def _build_conversion_config(args: argparse.Namespace) -> tuple[ConversionConfig
         overrides["scale_preview"] = args.scale_preview
     if getattr(args, "max_cell", None) is not None:
         overrides["max_cell"] = args.max_cell
+    if getattr(args, "no_sheet", False):
+        overrides["export_critic_sheet"] = False
 
     resolved = load_resolved_settings(
         explicit_path=getattr(args, "config", None) or None,
@@ -88,7 +89,7 @@ def _build_conversion_config(args: argparse.Namespace) -> tuple[ConversionConfig
         target_rows=int(v["target_height"]) if int(v.get("target_height") or 0) > 0 else None,
         fit_canvas=fit_tuple,
         anchor=str(v.get("anchor", "center")),
-        max_colors=int(v.get("max_colors", 24)),
+        max_colors=int(v.get("max_colors") or 24),
         core_fraction=float(v.get("core_fraction", 0.52)),
         outline_boost=bool(v.get("outline_boost", True)),
         outline_dark_luma=float(v.get("outline_luma", 68.0)),
@@ -98,19 +99,21 @@ def _build_conversion_config(args: argparse.Namespace) -> tuple[ConversionConfig
         bg_color_rgb=_parse_rgb_arg(v["bg_hex"]) if str(v.get("bg_hex") or "").strip() else None,
         chroma_key_global=bool(v.get("chroma_key", True)),
         despill=bool(v.get("despill", True)),
-        dither=str(v.get("dither", "none")),
+        dither=str(v.get("dither") or "none"),
         clean_orphans=not bool(getattr(args, "keep_orphans", False)) and bool(v.get("clean_orphans", True)),
         lock_palette=lock_pal,
         auto_trim_source=bool(getattr(args, "auto_trim", False)),
         crop_to_content=bool(v.get("crop_to_content", True)),
-        content_padding=int(v.get("content_padding", 1)),
+        content_padding=int(v.get("content_padding") if v.get("content_padding") is not None else 1),
         min_cell=float(v.get("min_cell", 3.0)),
         max_cell=float(v.get("max_cell", 72.0)),
     )
     return cfg, v, resolved.loaded_files
 
 
-def _save_preview_if_requested(img: Image.Image, out_path: Path, scale: int, preview_path: str = "") -> str | None:
+def _save_preview_if_requested(img: Any, out_path: Path, scale: int, preview_path: str = "") -> str | None:
+    from PIL import Image
+
     if scale <= 1 and not preview_path:
         return None
     eff_scale = max(2, scale) if scale > 1 else max(2, 256 // max(1, max(img.size)))
@@ -122,6 +125,10 @@ def _save_preview_if_requested(img: Image.Image, out_path: Path, scale: int, pre
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
+    from PIL import Image
+    from .critic_sheet import build_critic_sheet, build_tile_preview
+    from .sampler import convert_to_true_pixel_art
+
     src = Image.open(args.input)
     if args.crop:
         x0, y0, x1, y1 = (int(v) for v in args.crop.split(","))
@@ -141,14 +148,19 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     )
 
     sheet_saved: str | None = None
-    if args.sheet:
+    eff_sheet_path = args.sheet or (
+        str(out_path.with_name(f"{out_path.stem}_critic.png"))
+        if bool(vals.get("export_critic_sheet", False)) and not getattr(args, "no_sheet", False)
+        else ""
+    )
+    if eff_sheet_path:
         sheet = build_critic_sheet(
             res.reference_crop or src,
             res.image,
             title=args.title or f"{cfg.preset} | {out_path.stem}",
             palette_hex=res.palette_hex,
         )
-        sheet_path = Path(args.sheet)
+        sheet_path = Path(eff_sheet_path)
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
         sheet.save(sheet_path)
         sheet_saved = str(sheet_path)
@@ -187,7 +199,12 @@ def _cmd_convert(args: argparse.Namespace) -> int:
 
 
 def _cmd_patch(args: argparse.Namespace) -> int:
-    img = Image.open(args.input)
+    import numpy as np
+    from PIL import Image
+    from .critic_sheet import build_critic_sheet
+    from .patcher import apply_pixel_patch
+
+    img = Image.open(args.input).convert("RGBA")
     patch_data = json.loads(Path(args.patch_json).read_text(encoding="utf-8-sig"))
     patched = apply_pixel_patch(img, patch_data)
     out_path = Path(args.output or args.input)
@@ -196,13 +213,16 @@ def _cmd_patch(args: argparse.Namespace) -> int:
 
     preview_saved = _save_preview_if_requested(patched, out_path, int(args.scale_preview or 0))
 
-    if args.sheet and args.reference:
-        ref = Image.open(args.reference)
-        if args.crop:
-            x0, y0, x1, y1 = (int(v) for v in args.crop.split(","))
-            ref = ref.crop((x0, y0, x1, y1))
-        import numpy as np
-
+    sheet_saved: str | None = None
+    if args.sheet:
+        if args.reference:
+            ref = Image.open(args.reference)
+            if args.crop:
+                x0, y0, x1, y1 = (int(v) for v in args.crop.split(","))
+                ref = ref.crop((x0, y0, x1, y1))
+        else:
+            # Fall back to crisp upscaled pre-patch image so `--sheet` without `--reference` NEVER silently no-ops!
+            ref = img.resize((img.width * 8, img.height * 8), Image.Resampling.NEAREST)
         rgba = patched.convert("RGBA")
         arr = np.asarray(rgba)
         op = arr[arr[:, :, 3] > 0][:, :3]
@@ -212,12 +232,26 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         sheet_path = Path(args.sheet)
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
         sheet.save(sheet_path)
+        sheet_saved = str(sheet_path)
 
-    print(json.dumps({"patched": str(out_path), "preview": preview_saved, "size": list(patched.size)}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "patched": str(out_path),
+                "preview": preview_saved,
+                "critic_sheet": sheet_saved,
+                "size": list(patched.size),
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
 def _cmd_slice(args: argparse.Namespace) -> int:
+    from PIL import Image
+    from .slicer import slice_sprite_sheet
+
     src = Image.open(args.input)
     cfg, vals, loaded_cfgs = _build_conversion_config(args)
     frame_sz = parse_size_spec(args.frame_size) if args.frame_size else cfg.fit_canvas
@@ -280,19 +314,48 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _probe_pkg_version(module_name: str) -> str | None:
+    if importlib.util.find_spec(module_name) is None:
+        return None
+    try:
+        mod = __import__(module_name)
+        return str(getattr(mod, "__version__", "installed"))
+    except Exception:
+        return None
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    import numpy as np
-    import PIL
+    pil_ver = _probe_pkg_version("PIL")
+    np_ver = _probe_pkg_version("numpy")
+    missing = [pkg for mod, pkg in ((pil_ver, "pillow"), (np_ver, "numpy")) if mod is None]
+
+    # Check if isolated cache venv already exists
+    sys_name = platform.system()
+    if os.environ.get("PIXELFORGE_VENV", "").strip():
+        venv_dir = Path(os.environ["PIXELFORGE_VENV"].strip())
+    elif sys_name == "Windows":
+        venv_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "pixelforge" / "venv"
+    elif sys_name == "Darwin":
+        venv_dir = Path.home() / "Library" / "Caches" / "pixelforge" / "venv"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        venv_dir = (Path(xdg) if xdg else (Path.home() / ".cache")) / "pixelforge" / "venv"
+    venv_py = (venv_dir / "Scripts" / "python.exe") if sys_name == "Windows" else (venv_dir / "bin" / "python")
 
     resolved = load_resolved_settings(explicit_path=args.config or None)
+    status = "ok" if not missing else ("ready_via_cache_venv" if venv_py.is_file() else "auto_bootstrap_on_first_run")
     print(
         json.dumps(
             {
-                "status": "ok",
+                "status": status,
                 "python": platform.python_version(),
-                "platform": platform.system(),
-                "pillow": PIL.__version__,
-                "numpy": np.__version__,
+                "executable": sys.executable,
+                "platform": sys_name,
+                "uv_available": shutil.which("uv") is not None,
+                "managed_venv": str(venv_py) if venv_py.is_file() else None,
+                "pillow": pil_ver,
+                "numpy": np_ver,
+                "missing_in_current_python": missing,
                 "loaded_configs": resolved.loaded_files,
                 "effective_defaults": resolved.values,
                 "presets": list(PRESETS.keys()),
@@ -348,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument("--crop", default="", help="Optional source crop x0,y0,x1,y1")
     p_conv.add_argument("--preview-output", default="", help="Optional explicit path for upscaled preview PNG")
     p_conv.add_argument("--sheet", default="", help="Optional path for 3-panel Visual Critic PNG")
+    p_conv.add_argument("--no-sheet", action="store_true", help="Disable critic sheet even when export_critic_sheet=true in config")
     p_conv.add_argument("--tile-preview", default="", help="Optional path for 3x3 seamless tile verification PNG")
     p_conv.add_argument("--title", default="")
     _add_shared_conversion_args(p_conv)
@@ -356,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     p_patch.add_argument("input", help="Existing true pixel PNG")
     p_patch.add_argument("--patch-json", required=True, help="JSON file with set/clear/rect/replace_color/mirror_left_to_right")
     p_patch.add_argument("-o", "--output", default="", help="Output path (defaults to overwrite input)")
-    p_patch.add_argument("--reference", default="", help="Optional original reference image for critic sheet")
+    p_patch.add_argument("--reference", default="", help="Optional original reference image for critic sheet (defaults to pre-patch image)")
     p_patch.add_argument("--crop", default="")
     p_patch.add_argument("--sheet", default="")
     p_patch.add_argument("--title", default="")
@@ -378,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init-config", help="Create a customizable pixelforge.json defaults file")
     p_init.add_argument("-o", "--output", default="pixelforge.json", help="Config file path to create")
     p_init.add_argument("--preset", choices=list(PRESETS.keys()), default="sprite")
-    p_init.add_argument("--palette", default="auto")
+    p_init.add_argument("--palette", choices=["auto", *BUILTIN_PALETTES.keys()], default="auto")
 
     p_doc = sub.add_parser("doctor", help="Check Python/Pillow/NumPy dependencies and effective config layers")
     p_doc.add_argument("--config", default="")
