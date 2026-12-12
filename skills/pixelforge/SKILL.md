@@ -75,6 +75,11 @@ python "<SKILL_DIR>/scripts/run.py" convert input.png \
   --sheet critic_sheet.png
 ```
 
+> **Automatic 1px Outer Contour Integrity (`--heal-outline`)**:
+> - The `sprite` preset automatically enables `--heal-outline reinforce` with `--outline-color auto` (dynamically inferring the sprite's own contour color — black, deep navy, warm brown, or dark plum — without hardcoding any palette) and neutralizes residual edge chroma fringes for any active `--bg-hex` when `--despill` is on.
+> - For thin 1px–2px structures (ropes, swords, fences, bridges) that should never shrink inward, pass `--heal-outline wrap` to pad and draw the 1px outer contour into transparent neighbors.
+> - Override contour color or gap threshold with `--outline-color "#RRGGBB"` and `--outline-max-luma <float>` (default `86.0`), or disable with `--heal-outline off`. Presets `lineless`, `icon`, `tile`, `scene`, and `photo` default to `--heal-outline off`.
+
 Seamless tile (also renders a 3x3 tiling verification image):
 
 ```bash

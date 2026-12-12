@@ -6,18 +6,20 @@ from typing import Any
 from .config import DEFAULT_SETTINGS, PRESETS, ResolvedSettings, load_resolved_settings, parse_size_spec, write_default_config
 from .palettes import BUILTIN_PALETTES, PALETTE_DESCRIPTIONS, STARDEW_COZY_PALETTE, load_palette_file, resolve_palette
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ConversionConfig": (".sampler", "ConversionConfig"),
     "ConversionResult": (".sampler", "ConversionResult"),
     "DetectedGrid": (".grid_detect", "DetectedGrid"),
+    "OutlineHealStats": (".sampler", "OutlineHealStats"),
     "SliceResult": (".slicer", "SliceResult"),
     "apply_pixel_patch": (".patcher", "apply_pixel_patch"),
     "build_critic_sheet": (".critic_sheet", "build_critic_sheet"),
     "build_tile_preview": (".critic_sheet", "build_tile_preview"),
     "convert_to_true_pixel_art": (".sampler", "convert_to_true_pixel_art"),
     "detect_pixel_grid": (".grid_detect", "detect_pixel_grid"),
+    "heal_sprite_outline": (".sampler", "heal_sprite_outline"),
     "optimize_grid_phase": (".grid_detect", "optimize_grid_phase"),
     "slice_sprite_sheet": (".slicer", "slice_sprite_sheet"),
 }
@@ -41,6 +43,7 @@ __all__ = [
     "ConversionResult",
     "DEFAULT_SETTINGS",
     "DetectedGrid",
+    "OutlineHealStats",
     "PALETTE_DESCRIPTIONS",
     "PRESETS",
     "ResolvedSettings",
@@ -52,6 +55,7 @@ __all__ = [
     "build_tile_preview",
     "convert_to_true_pixel_art",
     "detect_pixel_grid",
+    "heal_sprite_outline",
     "load_palette_file",
     "load_resolved_settings",
     "optimize_grid_phase",

@@ -1,5 +1,5 @@
 {
-  "_comment": "PixelForge general default configuration. Set preset-driven fields (max_colors, dither, despill) to null so they inherit cleanly from --preset. Copy to ~/.pixelforge.json or ./pixelforge.json to customize.",
+  "_comment": "PixelForge general default configuration. Set preset-driven fields (max_colors, dither, despill, heal_outline, outline_max_luma) to null so they inherit cleanly from --preset. Copy to ~/.pixelforge.json or ./pixelforge.json to customize.",
   "preset": "sprite",
   "palette": "auto",
   "palette_file": "",
@@ -13,6 +13,9 @@
   "bg_tol": 26.0,
   "chroma_key": true,
   "despill": null,
+  "heal_outline": null,
+  "outline_color": "auto",
+  "outline_max_luma": null,
   "scale_preview": 4,
   "export_critic_sheet": false
 }

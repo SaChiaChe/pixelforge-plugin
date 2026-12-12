@@ -38,8 +38,11 @@ class ConversionConfig:
     max_colors: int = 24
     core_fraction: float = 0.52  # Sample inner 52% of each grid cell (zero boundary blur)
     outline_boost: bool = True  # Preserve crisp 1px dark outlines (disable for lineless / tile / scene / photo)
-    outline_dark_luma: float = 68.0
-    outline_ratio_threshold: float = 0.28
+    outline_dark_luma: float = 76.0
+    outline_ratio_threshold: float = 0.18
+    heal_outline: str | None = None  # None -> "reinforce" for sprite preset, "off" for lineless/icon/tile/scene/photo
+    outline_color: str = "auto"  # "auto" (infer sprite's own contour color) or "#RRGGBB"
+    outline_max_luma: float = 86.0
     remove_background: bool = True
     bg_tolerance_lab: float = 26.0
     bg_color_rgb: tuple[int, int, int] | None = None  # None -> auto-detect from corners/border
@@ -54,6 +57,37 @@ class ConversionConfig:
     min_cell: float = 3.0
     max_cell: float = 72.0
 
+    def __post_init__(self) -> None:
+        if self.heal_outline is None:
+            default_heal = "reinforce" if (self.preset or "sprite").strip().lower() == "sprite" else "off"
+            object.__setattr__(self, "heal_outline", default_heal)
+        else:
+            norm = str(self.heal_outline).strip().lower()
+            if norm not in ("off", "reinforce", "wrap"):
+                raise ValueError(
+                    f"Invalid heal_outline mode {self.heal_outline!r}. Choose from: off, reinforce, wrap"
+                )
+            object.__setattr__(self, "heal_outline", norm)
+
+        oc = (self.outline_color or "auto").strip()
+        if oc.lower() == "auto":
+            object.__setattr__(self, "outline_color", "auto")
+        else:
+            _hex_to_rgb(oc)  # Validate 6-digit hex early
+            object.__setattr__(self, "outline_color", "#" + oc.lstrip("#").lower())
+
+
+@dataclass
+class OutlineHealStats:
+    """Diagnostics returned by the post-sampling outline integrity & edge cleanup pass."""
+
+    mode: str = "off"
+    outline_hex: str | None = None
+    orphans_removed: int = 0
+    pixels_healed: int = 0
+    fringe_fixed: int = 0
+    pad_added: int = 0
+
 
 @dataclass
 class ConversionResult:
@@ -65,10 +99,15 @@ class ConversionResult:
     opaque_pixels: int = 0
     reference_crop: Image.Image | None = None
     despilled_pixels: int = 0
+    healed_outline_pixels: int = 0
+    healed_fringe_pixels: int = 0
+    detected_outline_hex: str | None = None
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     h = hex_color.strip().lstrip("#")
+    if len(h) != 6:
+        raise ValueError(f"Expected 6-digit hex color (e.g. #2b211e), got: {hex_color!r}")
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
@@ -120,18 +159,23 @@ def _sample_cell_color(
     outline_boost: bool,
     outline_dark_luma: float,
     outline_ratio_threshold: float,
+    cell_alpha: np.ndarray | None = None,
 ) -> tuple[int, int, int]:
     """Pick ONE crisp representative RGB for a single pixel cell without blurry RGB averaging."""
     ch, cw, _ = cell_rgb.shape
     if ch == 0 or cw == 0:
         return (0, 0, 0)
 
+    opaque_all = (cell_alpha.reshape(-1) >= 128) if cell_alpha is not None else None
     if outline_boost:
-        flat_all = cell_rgb.reshape(-1, 3).astype(np.float32)
-        luma_all = 0.299 * flat_all[:, 0] + 0.587 * flat_all[:, 1] + 0.114 * flat_all[:, 2]
+        flat_all = cell_rgb.reshape(-1, 3)
+        if opaque_all is not None and np.any(opaque_all):
+            flat_all = flat_all[opaque_all]
+        flat_all_f = flat_all.astype(np.float32)
+        luma_all = 0.299 * flat_all_f[:, 0] + 0.587 * flat_all_f[:, 1] + 0.114 * flat_all_f[:, 2]
         dark_mask = luma_all <= outline_dark_luma
         if float(dark_mask.mean()) >= outline_ratio_threshold:
-            dark_px = flat_all[dark_mask]
+            dark_px = flat_all_f[dark_mask]
             med = np.median(dark_px, axis=0)
             dists = np.sum((dark_px - med) ** 2, axis=1)
             chosen = dark_px[int(np.argmin(dists))]
@@ -141,6 +185,12 @@ def _sample_cell_color(
     pad_x = max(0, int(round(cw * (1.0 - core_fraction) * 0.5)))
     core = cell_rgb[pad_y : max(pad_y + 1, ch - pad_y), pad_x : max(pad_x + 1, cw - pad_x)]
     flat = core.reshape(-1, 3)
+    if cell_alpha is not None:
+        core_a = cell_alpha[pad_y : max(pad_y + 1, ch - pad_y), pad_x : max(pad_x + 1, cw - pad_x)].reshape(-1) >= 128
+        if np.any(core_a):
+            flat = flat[core_a]
+        elif opaque_all is not None and np.any(opaque_all):
+            flat = cell_rgb.reshape(-1, 3)[opaque_all]
 
     binned = (flat >> 3).astype(np.int32)
     keys = (binned[:, 0] << 10) | (binned[:, 1] << 5) | binned[:, 2]
@@ -457,6 +507,290 @@ def _clean_orphan_pixels(rgb_grid: np.ndarray, alpha_grid: np.ndarray) -> tuple[
     return rgb_grid, new_alpha
 
 
+def _rgb_luma(rgb_arr: np.ndarray) -> np.ndarray:
+    """Compute Rec.601 luma for an RGB array of shape (..., 3)."""
+    f = rgb_arr.astype(np.float32)
+    return 0.299 * f[..., 0] + 0.587 * f[..., 1] + 0.114 * f[..., 2]
+
+
+def _exterior_silhouette_mask(opaque_mask: np.ndarray) -> np.ndarray:
+    """Return 4-connected exterior silhouette pixels (opaque with >= 1 transparent 4-neighbor)."""
+    pad = np.pad(opaque_mask, 1, mode="constant", constant_values=False)
+    return opaque_mask & ((~pad[:-2, 1:-1]) | (~pad[2:, 1:-1]) | (~pad[1:-1, :-2]) | (~pad[1:-1, 2:]))
+
+
+def _chroma_fringe_mask(
+    rgb_grid: np.ndarray,
+    bg_rgb: tuple[int, int, int],
+    *,
+    max_luma: float = 114.0,
+) -> np.ndarray:
+    """
+    Generalized residual chroma-key fringe detector along dark exterior edges for ANY saturated
+    chroma-key background (magenta #FF00FF, green #00FF00, cyan #00FFFF, blue #0000FF, etc.).
+    """
+    h, w, _ = rgb_grid.shape
+    if not _is_saturated_chroma_bg(bg_rgb):
+        return np.zeros((h, w), dtype=bool)
+
+    bg = np.array(bg_rgb, dtype=np.float32)
+    bg_mid = 0.5 * (float(bg.max()) + float(bg.min()))
+    hi_chs = [i for i in range(3) if float(bg[i]) >= bg_mid]
+    lo_chs = [i for i in range(3) if float(bg[i]) < bg_mid]
+    if not hi_chs or not lo_chs:
+        return np.zeros((h, w), dtype=bool)
+
+    f = rgb_grid.astype(np.float32)
+    luma = _rgb_luma(f)
+    hi_vals = f[..., hi_chs]
+    lo_vals = f[..., lo_chs]
+    min_hi = np.min(hi_vals, axis=-1)
+    max_hi = np.max(hi_vals, axis=-1)
+    max_lo = np.max(lo_vals, axis=-1)
+
+    return (
+        (luma <= max_luma)
+        & (max_hi < 165.0)
+        & ((max_hi - max_lo) >= 22.0)
+        & ((min_hi - max_lo) >= 14.0)
+    )
+
+
+def _select_dark_medoid(pixels: np.ndarray, *, outline_max_luma: float) -> tuple[int, int, int]:
+    """Pick the darkness-weighted dominant observed dark RGB without introducing interpolated colors."""
+    binned = (pixels >> 3).astype(np.int32)
+    keys = (binned[:, 0] << 10) | (binned[:, 1] << 5) | binned[:, 2]
+    uniq, counts = np.unique(keys, return_counts=True)
+
+    best_score = -1.0
+    best_key = int(uniq[0])
+    denom = max(float(outline_max_luma), 1.0)
+    for k, cnt in zip(uniq.tolist(), counts.tolist()):
+        cluster = pixels[keys == k].astype(np.float32)
+        mean_luma = float(_rgb_luma(cluster).mean())
+        darkness_weight = 1.0 + 0.8 * max(0.0, (denom - mean_luma) / denom)
+        score = float(cnt) * darkness_weight
+        if score > best_score:
+            best_score = score
+            best_key = k
+
+    cluster = pixels[keys == best_key].astype(np.float32)
+    med = np.median(cluster, axis=0)
+    dists = np.sum((cluster - med) ** 2, axis=1)
+    chosen = cluster[int(np.argmin(dists))]
+    return int(chosen[0]), int(chosen[1]), int(chosen[2])
+
+
+def _infer_outline_rgb(
+    rgb_grid: np.ndarray,
+    alpha_grid: np.ndarray,
+    is_ext: np.ndarray,
+    *,
+    outline_max_luma: float,
+    bg_rgb: tuple[int, int, int] | None = None,
+    despill: bool = True,
+    lock_palette: Sequence[str] | None = None,
+) -> tuple[int, int, int]:
+    """
+    Dynamically infer the sprite's own darkest exterior contour color from existing dark exterior
+    silhouette pixels, falling back cleanly to darkest interior/palette color or neutral #2b211e.
+    """
+    luma = _rgb_luma(rgb_grid)
+    fringe = (
+        _chroma_fringe_mask(rgb_grid, bg_rgb, max_luma=max(outline_max_luma + 28.0, 114.0))
+        if (despill and bg_rgb is not None)
+        else np.zeros(alpha_grid.shape, dtype=bool)
+    )
+
+    # 1) Primary: clean dark exterior silhouette pixels (preserves black, navy, warm brown, plum, etc.)
+    dark_ext = is_ext & (luma <= outline_max_luma) & (~fringe)
+    if np.any(dark_ext):
+        return _select_dark_medoid(rgb_grid[dark_ext], outline_max_luma=outline_max_luma)
+
+    # 2) Fallback A: any clean dark opaque pixels inside the sprite
+    dark_any = (alpha_grid > 128) & (luma <= outline_max_luma) & (~fringe)
+    if np.any(dark_any):
+        return _select_dark_medoid(rgb_grid[dark_any], outline_max_luma=outline_max_luma)
+
+    # 3) Fallback B: darkest color in an explicitly locked palette (never breaks --palette!)
+    if lock_palette:
+        pal_rgbs = np.array([_hex_to_rgb(h) for h in lock_palette], dtype=np.uint8)
+        pal_lumas = _rgb_luma(pal_rgbs)
+        darkest = pal_rgbs[int(np.argmin(pal_lumas))]
+        return int(darkest[0]), int(darkest[1]), int(darkest[2])
+
+    # 4) Fallback C: darkest sprite pixel if reasonably dark, else neutral dark contour #2b211e
+    opaque = alpha_grid > 128
+    if np.any(opaque):
+        op_px = rgb_grid[opaque]
+        op_luma = _rgb_luma(op_px)
+        idx = int(np.argmin(op_luma))
+        if float(op_luma[idx]) <= 110.0:
+            p = op_px[idx]
+            return int(p[0]), int(p[1]), int(p[2])
+
+    return (0x2B, 0x21, 0x1E)
+
+
+def heal_sprite_outline(
+    rgb_grid: np.ndarray,
+    alpha_grid: np.ndarray,
+    *,
+    mode: str = "reinforce",
+    outline_color: str = "auto",
+    outline_max_luma: float = 86.0,
+    bg_rgb: tuple[int, int, int] | None = None,
+    despill: bool = True,
+    clean_orphans: bool = True,
+    lock_palette: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, OutlineHealStats]:
+    """
+    General, palette-agnostic post-sampling outline integrity & edge cleanup pass for transparent sprites:
+    - Step A: Remove isolated 1px floating orphan crumbs.
+    - Step B: Repair broken 1px exterior contours (`reinforce` in-place OR `wrap` outward without shrinking thin shapes).
+    - Step C: Neutralize residual chroma-key fringe tint along dark exterior edges (for any active chroma bg).
+    - Guarantee strict binary alpha (0 or 255).
+    """
+    norm_mode = (mode or "off").strip().lower()
+    if norm_mode not in ("off", "reinforce", "wrap"):
+        raise ValueError(f"Invalid heal_outline mode {mode!r}. Choose from: off, reinforce, wrap")
+
+    if norm_mode == "off" or not np.any(alpha_grid > 128) or not np.any(alpha_grid <= 128):
+        return rgb_grid, alpha_grid, OutlineHealStats(mode=norm_mode)
+
+    rgb_work = rgb_grid.copy()
+    alpha_work = np.where(alpha_grid > 128, 255, 0).astype(np.uint8)
+    a = alpha_work > 128
+
+    # Step A: Remove isolated 1px floating orphan crumbs
+    orphans_removed = 0
+    if clean_orphans:
+        pad = np.pad(a, 1, mode="constant", constant_values=False)
+        n4 = (
+            pad[:-2, 1:-1].astype(np.int32)
+            + pad[2:, 1:-1].astype(np.int32)
+            + pad[1:-1, :-2].astype(np.int32)
+            + pad[1:-1, 2:].astype(np.int32)
+        )
+        if norm_mode == "wrap":
+            # In wrap mode, keep 1px diagonal lines intact (only remove completely isolated n8 == 0 crumbs)
+            n8 = (
+                n4
+                + pad[:-2, :-2].astype(np.int32)
+                + pad[:-2, 2:].astype(np.int32)
+                + pad[2:, :-2].astype(np.int32)
+                + pad[2:, 2:].astype(np.int32)
+            )
+            orphans = a & (n8 == 0)
+        else:
+            orphans = a & (n4 == 0)
+        orphans_removed = int(orphans.sum())
+        if orphans_removed > 0:
+            alpha_work[orphans] = 0
+            rgb_work[orphans] = 0
+            a = alpha_work > 128
+
+    if not np.any(a):
+        return rgb_work, alpha_work, OutlineHealStats(mode=norm_mode, orphans_removed=orphans_removed)
+
+    is_ext = _exterior_silhouette_mask(a)
+
+    # Resolve outline color dynamically or from explicit #RRGGBB
+    oc_norm = (outline_color or "auto").strip()
+    if oc_norm.lower() == "auto":
+        outline_rgb = _infer_outline_rgb(
+            rgb_work,
+            alpha_work,
+            is_ext,
+            outline_max_luma=outline_max_luma,
+            bg_rgb=bg_rgb,
+            despill=despill,
+            lock_palette=lock_palette,
+        )
+    else:
+        outline_rgb = _hex_to_rgb(oc_norm)
+
+    outline_hex = _rgb_to_hex(outline_rgb)
+    luma = _rgb_luma(rgb_work)
+    bright_ext = is_ext & (luma > outline_max_luma)
+
+    # Step B: Heal broken 1px exterior contours
+    pixels_healed = 0
+    pad_added = 0
+    if norm_mode == "wrap":
+        if np.any(bright_ext):
+            touches_edge = bool(
+                np.any(bright_ext[0, :])
+                or np.any(bright_ext[-1, :])
+                or np.any(bright_ext[:, 0])
+                or np.any(bright_ext[:, -1])
+            )
+            if touches_edge:
+                rgb_work = np.pad(rgb_work, ((1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0)
+                alpha_work = np.pad(alpha_work, ((1, 1), (1, 1)), mode="constant", constant_values=0)
+                bright_ext = np.pad(bright_ext, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+                a = alpha_work > 128
+                pad_added = 1
+
+            be_pad = np.pad(bright_ext, 1, mode="constant", constant_values=False)
+            be_dil = (
+                be_pad[:-2, 1:-1]
+                | be_pad[2:, 1:-1]
+                | be_pad[1:-1, :-2]
+                | be_pad[1:-1, 2:]
+            )
+            add_mask = (~a) & be_dil
+            pixels_healed = int(add_mask.sum())
+            if pixels_healed > 0:
+                rgb_work[add_mask] = outline_rgb
+                alpha_work[add_mask] = 255
+    else:
+        # "reinforce": convert exposed bright exterior silhouette gaps in-place
+        pixels_healed = int(bright_ext.sum())
+        if pixels_healed > 0:
+            rgb_work[bright_ext] = outline_rgb
+
+    # Step C: Neutralize residual chroma-key fringe tint along dark exterior edges
+    fringe_fixed = 0
+    if despill and bg_rgb is not None and _is_saturated_chroma_bg(bg_rgb):
+        a2 = alpha_work > 128
+        is_ext2 = _exterior_silhouette_mask(a2)
+        outline_sample = np.array([[outline_rgb]], dtype=np.uint8)
+        outline_is_chroma_like = bool(
+            _chroma_fringe_mask(
+                outline_sample,
+                bg_rgb,
+                max_luma=max(outline_max_luma + 28.0, 114.0),
+            )[0, 0]
+        )
+        if not outline_is_chroma_like:
+            fringe_mask = is_ext2 & _chroma_fringe_mask(
+                rgb_work,
+                bg_rgb,
+                max_luma=max(outline_max_luma + 28.0, 114.0),
+            )
+            fringe_fixed = int(fringe_mask.sum())
+            if fringe_fixed > 0:
+                rgb_work[fringe_mask] = outline_rgb
+
+    # Guarantee strict binary alpha (0 or 255)
+    alpha_work = np.where(alpha_work > 128, 255, 0).astype(np.uint8)
+    rgb_work[alpha_work == 0] = 0
+
+    return (
+        rgb_work,
+        alpha_work,
+        OutlineHealStats(
+            mode=norm_mode,
+            outline_hex=outline_hex,
+            orphans_removed=orphans_removed,
+            pixels_healed=pixels_healed,
+            fringe_fixed=fringe_fixed,
+            pad_added=pad_added,
+        ),
+    )
+
+
 def _trim_source_margins(
     src_rgb_arr: np.ndarray,
     *,
@@ -503,6 +837,13 @@ def _center_crop_aspect(img: Image.Image, target_w: int, target_h: int) -> Image
 def _place_on_canvas(sprite: Image.Image, canvas_w: int, canvas_h: int, *, anchor: str, pad: int) -> Image.Image:
     """Place a square-pixel sprite onto an exact (canvas_w, canvas_h) transparent RGBA canvas using `anchor`."""
     sw, sh = sprite.size
+    if sw > canvas_w or sh > canvas_h:
+        crop_w = min(sw, canvas_w)
+        crop_h = min(sh, canvas_h)
+        cx0 = (sw - crop_w) // 2
+        cy0 = (sh - crop_h) // 2
+        sprite = sprite.crop((cx0, cy0, cx0 + crop_w, cy0 + crop_h))
+        sw, sh = sprite.size
     canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     anc = (anchor or "center").strip().lower()
 
@@ -555,8 +896,9 @@ def convert_to_true_pixel_art(
             src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
             src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
             pad = cfg.content_padding if min(cw, ch) >= 2 * cfg.content_padding + 6 else 0
-            avail_w = max(1, cw - 2 * pad)
-            avail_h = max(1, ch - 2 * pad)
+            wrap_reserve = 1 if (cfg.heal_outline == "wrap" and min(cw, ch) >= 2 * (pad + 1) + 4) else 0
+            avail_w = max(1, cw - 2 * (pad + wrap_reserve))
+            avail_h = max(1, ch - 2 * (pad + wrap_reserve))
             bw, bh = src_rgba.size
             scale = min(avail_w / float(max(1, bw)), avail_h / float(max(1, bh)))
             target_cols = max(1, min(avail_w, int(round(bw * scale))))
@@ -568,8 +910,9 @@ def convert_to_true_pixel_art(
                 src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
                 src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
             pad = cfg.content_padding if min(cw, ch) >= 2 * cfg.content_padding + 6 else 0
-            avail_w = max(1, cw - 2 * pad)
-            avail_h = max(1, ch - 2 * pad)
+            wrap_reserve = 1 if (cfg.heal_outline == "wrap" and min(cw, ch) >= 2 * (pad + 1) + 4) else 0
+            avail_w = max(1, cw - 2 * (pad + wrap_reserve))
+            avail_h = max(1, ch - 2 * (pad + wrap_reserve))
             bw, bh = src_rgba.size
             scale = min(avail_w / float(max(1, bw)), avail_h / float(max(1, bh)))
             target_cols = max(1, min(avail_w, int(round(bw * scale))))
@@ -616,6 +959,7 @@ def convert_to_true_pixel_art(
         for c in range(grid.cols):
             x0 = max(0, int(round(grid.offset_x + c * grid.cell_w)))
             x1 = min(w, max(x0 + 1, int(round(grid.offset_x + (c + 1) * grid.cell_w))))
+            cell_a = None
             if has_existing_alpha:
                 cell_a = src_alpha_arr[y0:y1, x0:x1]
                 if float((cell_a >= 128).mean()) < 0.45:
@@ -627,6 +971,7 @@ def convert_to_true_pixel_art(
                 outline_boost=cfg.outline_boost,
                 outline_dark_luma=cfg.outline_dark_luma,
                 outline_ratio_threshold=cfg.outline_ratio_threshold,
+                cell_alpha=cell_a,
             )
 
     detected_bg: tuple[int, int, int] | None = cfg.bg_color_rgb
@@ -659,6 +1004,20 @@ def convert_to_true_pixel_art(
         dither=cfg.dither,
     )
 
+    heal_stats = OutlineHealStats(mode=str(cfg.heal_outline or "off"))
+    if cfg.remove_background and cfg.heal_outline != "off" and np.any(out_alpha == 0) and np.any(out_alpha > 0):
+        out_rgb, out_alpha, heal_stats = heal_sprite_outline(
+            out_rgb,
+            out_alpha,
+            mode=str(cfg.heal_outline),
+            outline_color=cfg.outline_color,
+            outline_max_luma=cfg.outline_max_luma,
+            bg_rgb=detected_bg,
+            despill=cfg.despill,
+            clean_orphans=cfg.clean_orphans,
+            lock_palette=cfg.lock_palette,
+        )
+
     rgba = np.dstack([out_rgb, out_alpha])
     rgba[out_alpha == 0] = (0, 0, 0, 0)
 
@@ -679,15 +1038,17 @@ def convert_to_true_pixel_art(
         if cfg.crop_to_content and cfg.remove_background and np.any(out_alpha > 0):
             ys, xs = np.where(out_alpha > 0)
             pad = max(0, int(cfg.content_padding))
+            cur_rows, cur_cols = out_alpha.shape
             r0 = max(0, int(ys.min()) - pad)
-            r1 = min(grid.rows, int(ys.max()) + 1 + pad)
+            r1 = min(cur_rows, int(ys.max()) + 1 + pad)
             c0 = max(0, int(xs.min()) - pad)
-            c1 = min(grid.cols, int(xs.max()) + 1 + pad)
+            c1 = min(cur_cols, int(xs.max()) + 1 + pad)
             rgba = rgba[r0:r1, c0:c1]
-            rx0 = max(0, int(round(grid.offset_x + c0 * grid.cell_w)))
-            ry0 = max(0, int(round(grid.offset_y + r0 * grid.cell_h)))
-            rx1 = min(w, max(rx0 + 1, int(round(grid.offset_x + c1 * grid.cell_w))))
-            ry1 = min(h, max(ry0 + 1, int(round(grid.offset_y + r1 * grid.cell_h))))
+            off = heal_stats.pad_added
+            rx0 = max(0, int(round(grid.offset_x + (c0 - off) * grid.cell_w)))
+            ry0 = max(0, int(round(grid.offset_y + (r0 - off) * grid.cell_h)))
+            rx1 = min(w, max(rx0 + 1, int(round(grid.offset_x + (c1 - off) * grid.cell_w))))
+            ry1 = min(h, max(ry0 + 1, int(round(grid.offset_y + (r1 - off) * grid.cell_h))))
             ref_crop = src_rgba.crop((rx0, ry0, rx1, ry1))
         final_img = Image.fromarray(rgba, mode="RGBA")
 
@@ -702,5 +1063,8 @@ def convert_to_true_pixel_art(
         palette_hex=palette_hex,
         opaque_pixels=int(len(opaque_px)),
         reference_crop=ref_crop,
-        despilled_pixels=despilled_count,
+        despilled_pixels=despilled_count + heal_stats.fringe_fixed,
+        healed_outline_pixels=heal_stats.pixels_healed,
+        healed_fringe_pixels=heal_stats.fringe_fixed,
+        detected_outline_hex=heal_stats.outline_hex,
     )

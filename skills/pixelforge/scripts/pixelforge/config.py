@@ -13,8 +13,10 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Standalone outlined character, pet, prop, or building sprite (transparent background)",
         "remove_background": True,
         "outline_boost": True,
-        "outline_dark_luma": 68.0,
-        "outline_ratio_threshold": 0.28,
+        "outline_dark_luma": 76.0,
+        "outline_ratio_threshold": 0.18,
+        "heal_outline": "reinforce",
+        "outline_max_luma": 86.0,
         "despill": True,
         "dither": "none",
         "crop_to_content": True,
@@ -26,6 +28,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Modern lineless indie / glowing neon / soft pastel sprite without dark contour outlines",
         "remove_background": True,
         "outline_boost": False,
+        "heal_outline": "off",
         "despill": True,
         "dither": "none",
         "crop_to_content": True,
@@ -39,6 +42,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "outline_boost": True,
         "outline_dark_luma": 68.0,
         "outline_ratio_threshold": 0.30,
+        "heal_outline": "off",
         "despill": True,
         "dither": "none",
         "crop_to_content": True,
@@ -50,6 +54,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Full-bleed seamless top-down ground, water, or wall tile (keeps edges intact, no alpha cutout)",
         "remove_background": False,
         "outline_boost": False,
+        "heal_outline": "off",
         "despill": False,
         "dither": "none",
         "crop_to_content": False,
@@ -61,6 +66,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Full-bleed pixel-art background, landscape, or banner (keeps background, subtle dithering option)",
         "remove_background": False,
         "outline_boost": False,
+        "heal_outline": "off",
         "despill": False,
         "dither": "bayer2",
         "crop_to_content": False,
@@ -72,6 +78,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Convert a real photograph, avatar selfie, or smooth illustration into authentic retro pixel art",
         "remove_background": False,
         "outline_boost": False,
+        "heal_outline": "off",
         "despill": False,
         "dither": "bayer4",
         "crop_to_content": False,
@@ -103,8 +110,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "content_padding": None,    # None -> inherit from preset
     "clean_orphans": None,      # None -> inherit from preset
     "core_fraction": 0.52,
-    "outline_luma": 68.0,
-    "outline_ratio": 0.28,
+    "outline_luma": None,       # None -> inherit from preset (76.0 for sprite, 68.0 fallback)
+    "outline_ratio": None,      # None -> inherit from preset (0.18 for sprite, 0.28 fallback)
+    "heal_outline": None,       # None -> inherit from preset ("reinforce" for sprite, "off" for others)
+    "outline_color": "auto",    # "auto" (infer sprite's own contour color) or "#RRGGBB"
+    "outline_max_luma": None,   # None -> inherit from preset (86.0)
     "scale_preview": 0,
     "export_critic_sheet": False,
     "min_cell": 3.0,
@@ -224,10 +234,24 @@ def load_resolved_settings(
         "max_colors": "max_colors",
         "outline_luma": "outline_dark_luma",
         "outline_ratio": "outline_ratio_threshold",
+        "heal_outline": "heal_outline",
+        "outline_max_luma": "outline_max_luma",
     }
     for cfg_key, preset_key in preset_field_map.items():
         if merged.get(cfg_key) is None and preset_key in preset_defaults:
             merged[cfg_key] = preset_defaults[preset_key]
+
+    # Neutral fallbacks for preset-driven fields omitted on non-outlined presets
+    if merged.get("outline_luma") is None:
+        merged["outline_luma"] = 68.0
+    if merged.get("outline_ratio") is None:
+        merged["outline_ratio"] = 0.28
+    if merged.get("heal_outline") is None:
+        merged["heal_outline"] = "off"
+    if merged.get("outline_max_luma") is None:
+        merged["outline_max_luma"] = 86.0
+    if not merged.get("outline_color"):
+        merged["outline_color"] = "auto"
 
     # Apply final CLI overrides (highest precedence)
     merged.update(cli_overrides)
@@ -270,6 +294,9 @@ def write_default_config(dest: str | Path, *, preset: str = "sprite", palette: s
         "bg_tol": 26.0,
         "chroma_key": True,
         "despill": None,
+        "heal_outline": None,
+        "outline_color": "auto",
+        "outline_max_luma": None,
         "scale_preview": 4,
         "export_critic_sheet": False,
     }

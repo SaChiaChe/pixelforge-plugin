@@ -45,7 +45,7 @@ Most AI image generators output high-resolution `1024x1024` JPEGs with fake "pix
 
 1. **First-Principles Grid Detection**: Automatically detects native pixel block pitch from tiny `16x16` icons up to detailed `256x256` sprites, or locks cleanly to any exact `--fit WxH` / `-W` / `-H` size while keeping 100% square pixels.
 2. **6 Style Presets (`--preset`)**: `sprite`, `lineless`, `icon`, `tile`, `scene`, and `photo` — works for outlined RPG sprites, lineless neon indie art, seamless ground tiles, full-bleed landscapes, and real photos.
-3. **Automatic Chroma-Key Despill (`--despill`)**: Eliminates magenta (`#FF00FF`), green (`#00FF00`), and cyan edge halos automatically while protecting interior pink/green artwork colors.
+3. **Automatic Chroma-Key Despill & 1px Contour Healing (`--despill`, `--heal-outline`)**: Eliminates magenta (`#FF00FF`), green (`#00FF00`), cyan, or any saturated chroma-key edge halos automatically, and repairs broken 1px exterior outlines (`reinforce` or non-shrinking `wrap`) by dynamically inferring each sprite's own contour color (`--outline-color auto` or `#RRGGBB`).
 4. **Adaptive CIELAB + Built-in & Lospec Palettes**: Preserves tiny vibrant accents (sparkling eyes, golden glints, flowers) or snaps cleanly to `gameboy`, `pico8`, `nes`, `cyberpunk`, `pastel`, `endesga32`, `stardew`, or any Lospec `.hex` / Aseprite `.gpl` file, with optional `bayer2` / `bayer4` ordered dithering.
 5. **Multi-Frame Sprite-Sheet Slicer (`slice`)**: Splits `CxR` animation strips into uniform aligned canvases (`--anchor bottom-center`) with a single shared palette across all frames.
 6. **AI Visual Critic & Declarative Patching (`patch`)**: Renders a zero-distortion 3-panel inspection sheet with `(x, y)` coordinates so your AI agent visually verifies every asset and fixes tiny pixel details surgically.
@@ -97,6 +97,9 @@ python skills/pixelforge/scripts/run.py init-config -o pixelforge.json
   "anchor": "bottom-center",
   "dither": null,
   "despill": null,
+  "heal_outline": null,
+  "outline_color": "auto",
+  "outline_max_luma": null,
   "scale_preview": 8,
   "export_critic_sheet": false
 }
@@ -112,9 +115,13 @@ Precedence (lowest to highest): Built-in Defaults -> `~/.pixelforge.json` -> `$P
 # List all built-in palettes & style presets
 python3 skills/pixelforge/scripts/run.py palettes
 
-# Convert a 32x32 RPG sprite with 8x preview & visual critic sheet
+# Convert a 32x32 RPG sprite with 8x preview & visual critic sheet (auto contour healing enabled)
 python3 skills/pixelforge/scripts/run.py convert raw.png -o hero.png \
   --preset sprite --fit 32x32 --anchor bottom-center --scale-preview 8 --sheet critic.png
+
+# Wrap thin 1px–2px structures (ropes, fences, swords) with a 1px outer contour without shrinking
+python3 skills/pixelforge/scripts/run.py convert fence.png -o fence_true.png \
+  --preset sprite --heal-outline wrap --outline-color auto --scale-preview 6
 
 # Convert a landscape or photo into 4-color Game Boy art with Bayer4 dithering
 python3 skills/pixelforge/scripts/run.py convert photo.jpg -o gb_64.png \

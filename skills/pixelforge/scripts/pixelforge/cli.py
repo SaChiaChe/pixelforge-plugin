@@ -66,6 +66,12 @@ def _build_conversion_config(args: argparse.Namespace):
         overrides["outline_luma"] = args.outline_luma
     if getattr(args, "outline_ratio", None) is not None:
         overrides["outline_ratio"] = args.outline_ratio
+    if getattr(args, "heal_outline", None) is not None:
+        overrides["heal_outline"] = args.heal_outline
+    if getattr(args, "outline_color", None) is not None:
+        overrides["outline_color"] = args.outline_color
+    if getattr(args, "outline_max_luma", None) is not None:
+        overrides["outline_max_luma"] = args.outline_max_luma
     if getattr(args, "scale_preview", None) is not None:
         overrides["scale_preview"] = args.scale_preview
     if getattr(args, "max_cell", None) is not None:
@@ -92,8 +98,11 @@ def _build_conversion_config(args: argparse.Namespace):
         max_colors=int(v.get("max_colors") or 24),
         core_fraction=float(v.get("core_fraction", 0.52)),
         outline_boost=bool(v.get("outline_boost", True)),
-        outline_dark_luma=float(v.get("outline_luma", 68.0)),
-        outline_ratio_threshold=float(v.get("outline_ratio", 0.28)),
+        outline_dark_luma=float(v.get("outline_luma") if v.get("outline_luma") is not None else 76.0),
+        outline_ratio_threshold=float(v.get("outline_ratio") if v.get("outline_ratio") is not None else 0.18),
+        heal_outline=str(v.get("heal_outline") or "off"),
+        outline_color=str(v.get("outline_color") or "auto"),
+        outline_max_luma=float(v.get("outline_max_luma") if v.get("outline_max_luma") is not None else 86.0),
         remove_background=bool(v.get("remove_background", True)),
         bg_tolerance_lab=float(v.get("bg_tol", 26.0)),
         bg_color_rgb=_parse_rgb_arg(v["bg_hex"]) if str(v.get("bg_hex") or "").strip() else None,
@@ -190,6 +199,10 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 "palette": res.palette_hex,
                 "opaque_pixels": res.opaque_pixels,
                 "despilled_pixels": res.despilled_pixels,
+                "heal_outline": cfg.heal_outline,
+                "detected_outline": res.detected_outline_hex,
+                "healed_outline_pixels": res.healed_outline_pixels,
+                "healed_fringe_pixels": res.healed_fringe_pixels,
                 "loaded_configs": loaded_cfgs,
             },
             ensure_ascii=False,
@@ -325,6 +338,8 @@ def _probe_pkg_version(module_name: str) -> str | None:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    from . import __version__
+
     pil_ver = _probe_pkg_version("PIL")
     np_ver = _probe_pkg_version("numpy")
     missing = [pkg for mod, pkg in ((pil_ver, "pillow"), (np_ver, "numpy")) if mod is None]
@@ -348,6 +363,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "status": status,
+                "version": __version__,
                 "python": platform.python_version(),
                 "executable": sys.executable,
                 "platform": sys_name,
@@ -395,6 +411,23 @@ def _add_shared_conversion_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--core-fraction", type=float, default=None)
     p.add_argument("--outline-luma", type=float, default=None)
     p.add_argument("--outline-ratio", type=float, default=None)
+    p.add_argument(
+        "--heal-outline",
+        choices=["off", "reinforce", "wrap"],
+        default=None,
+        help="Repair broken 1px outer contours on transparent sprites (off | reinforce | wrap; default from preset)",
+    )
+    p.add_argument(
+        "--outline-color",
+        default=None,
+        help="Contour color for --heal-outline: 'auto' (infer sprite's own dark outline) or #RRGGBB",
+    )
+    p.add_argument(
+        "--outline-max-luma",
+        type=float,
+        default=None,
+        help="Exterior pixel luma above which a silhouette pixel is treated as a broken outline gap (default 86.0)",
+    )
     p.add_argument("--max-cell", type=float, default=None, help="Max auto-detected pixel cell size (default 72)")
     p.add_argument("--keep-orphans", action="store_true")
     p.add_argument("--auto-trim", action="store_true")
