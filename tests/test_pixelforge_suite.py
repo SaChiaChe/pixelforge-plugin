@@ -454,8 +454,8 @@ def test_plugin_manifest_skill_logo_examples_and_zero_private_leaks() -> None:
     ):
         assert (PLUGIN_ROOT / rel).is_file(), f"Missing required plugin file: {rel}"
 
-    # Verify zero local absolute paths or machine-specific leaks anywhere in plugin files!
-    forbidden = ("ai-enterprise", "C:\\Users\\", "C:/Users/", "/Users/", "/home/")
+    # Verify zero local absolute paths, machine leaks, or leftover template placeholders!
+    forbidden = ("ai-enterprise", "C:\\Users\\", "C:/Users/", "/Users/", "/home/", "<YOUR_HANDLE>")
     this_test = Path(__file__).resolve()
     for p in PLUGIN_ROOT.rglob("*"):
         if not p.is_file() or p.resolve() == this_test or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".pyc", ".webp"):

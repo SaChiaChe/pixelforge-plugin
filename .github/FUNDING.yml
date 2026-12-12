@@ -1,3 +1,5 @@
-# Replace <YOUR_HANDLE> with your Buy Me a Coffee username (e.g. sachiache)
-# GitHub will automatically display a native "Sponsor" button on your repository!
-buy_me_a_coffee: <YOUR_HANDLE>
+# Native Polar.sh + direct PixelForge Supporter Pack checkout link
+# GitHub automatically renders a native "Sponsor" button on your repository!
+polar: sunny-sand-studio
+custom:
+  - "https://buy.polar.sh/polar_cl_TQYUSpLLGAgXs5SUMjuJjzN5HnfzAB0UJBVTG3Gm8XB"
