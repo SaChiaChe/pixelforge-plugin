@@ -6,7 +6,7 @@ from typing import Any
 from .config import DEFAULT_SETTINGS, PRESETS, ResolvedSettings, load_resolved_settings, parse_size_spec, write_default_config
 from .palettes import BUILTIN_PALETTES, PALETTE_DESCRIPTIONS, STARDEW_COZY_PALETTE, load_palette_file, resolve_palette
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ConversionConfig": (".sampler", "ConversionConfig"),

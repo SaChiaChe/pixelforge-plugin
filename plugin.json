@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "pixelforge",
   "displayName": "PixelForge",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Convert AI art, photos, or sprite sheets into crisp 1px=1px true pixel art with retro palettes, dithering, chroma despill, and visual patching.",
   "author": {
     "name": "SaChiaChe",

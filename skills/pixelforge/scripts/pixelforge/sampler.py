@@ -40,6 +40,7 @@ class ConversionConfig:
     outline_boost: bool = True  # Preserve crisp 1px dark outlines (disable for lineless / tile / scene / photo)
     outline_dark_luma: float = 76.0
     outline_ratio_threshold: float = 0.18
+    preserve_features: bool | None = None  # None -> True for sprite/icon, False for lineless/tile/scene/photo
     heal_outline: str | None = None  # None -> "reinforce" for sprite preset, "off" for lineless/icon/tile/scene/photo
     outline_color: str = "auto"  # "auto" (infer sprite's own contour color) or "#RRGGBB"
     outline_max_luma: float = 86.0
@@ -58,8 +59,14 @@ class ConversionConfig:
     max_cell: float = 72.0
 
     def __post_init__(self) -> None:
+        preset_norm = (self.preset or "sprite").strip().lower()
+        if self.preserve_features is None:
+            object.__setattr__(self, "preserve_features", preset_norm in ("sprite", "icon"))
+        else:
+            object.__setattr__(self, "preserve_features", bool(self.preserve_features))
+
         if self.heal_outline is None:
-            default_heal = "reinforce" if (self.preset or "sprite").strip().lower() == "sprite" else "off"
+            default_heal = "reinforce" if preset_norm == "sprite" else "off"
             object.__setattr__(self, "heal_outline", default_heal)
         else:
             norm = str(self.heal_outline).strip().lower()
@@ -99,9 +106,11 @@ class ConversionResult:
     opaque_pixels: int = 0
     reference_crop: Image.Image | None = None
     despilled_pixels: int = 0
+    preserved_feature_pixels: int = 0
     healed_outline_pixels: int = 0
     healed_fringe_pixels: int = 0
     detected_outline_hex: str | None = None
+    mixel_warning: str | None = None
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -160,6 +169,8 @@ def _sample_cell_color(
     outline_dark_luma: float,
     outline_ratio_threshold: float,
     cell_alpha: np.ndarray | None = None,
+    exclude_bg_lab: np.ndarray | None = None,
+    bg_tolerance_lab: float = 26.0,
 ) -> tuple[int, int, int]:
     """Pick ONE crisp representative RGB for a single pixel cell without blurry RGB averaging."""
     ch, cw, _ = cell_rgb.shape
@@ -171,6 +182,10 @@ def _sample_cell_color(
         flat_all = cell_rgb.reshape(-1, 3)
         if opaque_all is not None and np.any(opaque_all):
             flat_all = flat_all[opaque_all]
+        if exclude_bg_lab is not None and len(flat_all) > 0:
+            fg_m = np.linalg.norm(rgb_to_lab(flat_all.astype(np.float32)) - exclude_bg_lab, axis=-1) > max(14.0, bg_tolerance_lab)
+            if np.any(fg_m):
+                flat_all = flat_all[fg_m]
         flat_all_f = flat_all.astype(np.float32)
         luma_all = 0.299 * flat_all_f[:, 0] + 0.587 * flat_all_f[:, 1] + 0.114 * flat_all_f[:, 2]
         dark_mask = luma_all <= outline_dark_luma
@@ -556,6 +571,342 @@ def _chroma_fringe_mask(
     )
 
 
+def _medoid_rgb(pixels: np.ndarray) -> tuple[int, int, int]:
+    """Pick the dominant 5-bit bin medoid from an array of RGB pixels without blurry averaging."""
+    if len(pixels) == 0:
+        return (0, 0, 0)
+    binned = (pixels >> 3).astype(np.int32)
+    keys = (binned[:, 0] << 10) | (binned[:, 1] << 5) | binned[:, 2]
+    uniq, counts = np.unique(keys, return_counts=True)
+    top_key = uniq[int(np.argmax(counts))]
+    cluster = pixels[keys == top_key].astype(np.float32)
+    med = np.median(cluster, axis=0)
+    dists = np.sum((cluster - med) ** 2, axis=1)
+    best = cluster[int(np.argmin(dists))]
+    return int(best[0]), int(best[1]), int(best[2])
+
+
+def _preserve_interior_features(
+    src_rgb_arr: np.ndarray,
+    src_alpha_arr: np.ndarray,
+    *,
+    has_existing_alpha: bool,
+    grid: DetectedGrid,
+    out_rgb: np.ndarray,
+    out_alpha: np.ndarray,
+    detected_bg: tuple[int, int, int] | None,
+    bg_tolerance_lab: float,
+    despill: bool,
+) -> tuple[np.ndarray, int]:
+    """
+    Feature-Preserving Sampling for strictly interior sprite cells (general, palette-agnostic):
+    Rescues compact high-contrast interior micro-features (eyes, pupils, thin glasses frames,
+    smiles, bright eye glints, tiny pink noses/blushes, buttons) that would otherwise be erased
+    by majority voting during non-integer downsampling, while using sub-cell center-of-mass bleed
+    rejection + directional ridge NMS + 2x2 solid blob guard so 1x1/1x2 details stay razor-sharp
+    and outer outlines never thicken into 2px blocks!
+    """
+    rows, cols, _ = out_rgb.shape
+    h, w, _ = src_rgb_arr.shape
+    opaque = out_alpha > 128
+    if not np.any(opaque):
+        return out_rgb, 0
+
+    is_ext = _exterior_silhouette_mask(opaque)
+    strict_int = opaque & (~is_ext)
+    if not np.any(strict_int):
+        return out_rgb, 0
+
+    out = out_rgb.copy()
+    maj_luma = _rgb_luma(out_rgb)
+    maj_lab = rgb_to_lab(out_rgb.astype(np.float32))
+    bg_lab = rgb_to_lab(np.array(detected_bg, dtype=np.float32)) if (detected_bg is not None and not has_existing_alpha) else None
+    bg_thr = max(14.0, float(bg_tolerance_lab))
+    check_fringe = bool(despill and detected_bg is not None and _is_saturated_chroma_bg(detected_bg))
+
+    # Track 1 (Dark micro-features) energy & metadata across all cells
+    dark_energy = np.zeros((rows, cols), dtype=np.float32)
+    dark_cand = np.zeros((rows, cols), dtype=bool)
+    dark_com = np.full((rows, cols, 2), 0.5, dtype=np.float32)
+    dark_rgb = np.zeros((rows, cols, 3), dtype=np.uint8)
+
+    # Track 2 (High-contrast chromatic / bright micro-features) metadata
+    acc_energy = np.zeros((rows, cols), dtype=np.float32)
+    acc_cand = np.zeros((rows, cols), dtype=bool)
+    acc_com = np.full((rows, cols, 2), 0.5, dtype=np.float32)
+    acc_rgb = np.zeros((rows, cols, 3), dtype=np.uint8)
+    acc_lab = np.zeros((rows, cols, 3), dtype=np.float32)
+
+    # Keep dark_energy[is_ext] == 0.0 so interior eyes near curved cheek outlines aren't outranked by
+    # exterior contours during ridge NMS; outer-outline bleed is explicitly rejected via COM lean toward is_ext!
+    for r in range(rows):
+        y0 = max(0, int(round(grid.offset_y + r * grid.cell_h)))
+        y1 = min(h, max(y0 + 1, int(round(grid.offset_y + (r + 1) * grid.cell_h))))
+        for c in range(cols):
+            if not strict_int[r, c]:
+                continue
+            x0 = max(0, int(round(grid.offset_x + c * grid.cell_w)))
+            x1 = min(w, max(x0 + 1, int(round(grid.offset_x + (c + 1) * grid.cell_w))))
+            cell_rgb = src_rgb_arr[y0:y1, x0:x1]
+            ch, cw, _ = cell_rgb.shape
+            if ch == 0 or cw == 0:
+                continue
+
+            fg_2d = np.ones((ch, cw), dtype=bool)
+            if has_existing_alpha:
+                fg_2d &= src_alpha_arr[y0:y1, x0:x1] >= 128
+            if bg_lab is not None:
+                c_lab = rgb_to_lab(cell_rgb.astype(np.float32))
+                fg_2d &= np.linalg.norm(c_lab - bg_lab, axis=-1) > bg_thr
+            else:
+                c_lab = None
+
+            fg_count = int(fg_2d.sum())
+            if fg_count == 0:
+                continue
+
+            c_luma = _rgb_luma(cell_rgb)
+            m_l = float(maj_luma[r, c])
+
+            # Already-dark interior cell (e.g. captured eye or dark hair): record its true dark energy
+            if m_l <= 95.0:
+                d_frac = float((fg_2d & (c_luma <= 95.0)).sum()) / float(fg_count)
+                dark_energy[r, c] = max(0.55, d_frac)
+            else:
+                # Bright interior cell: check for compact dark high-contrast micro-feature
+                dark_m = fg_2d & (c_luma <= 95.0) & ((m_l - c_luma) >= 52.0)
+                if check_fringe and detected_bg is not None and np.any(dark_m):
+                    dark_m &= ~_chroma_fringe_mask(cell_rgb, detected_bg, max_luma=114.0)
+                d_cnt = int(dark_m.sum())
+                d_ratio = float(d_cnt) / float(fg_count)
+                if d_ratio >= 0.12:
+                    ys, xs = np.where(dark_m)
+                    cx = float(xs.mean()) / float(max(1, cw - 1)) if cw > 1 else 0.5
+                    cy = float(ys.mean()) / float(max(1, ch - 1)) if ch > 1 else 0.5
+                    dark_energy[r, c] = d_ratio
+                    dark_cand[r, c] = True
+                    dark_com[r, c] = (cx, cy)
+                    dark_rgb[r, c] = _medoid_rgb(cell_rgb[dark_m])
+                    continue
+
+            # Track 2: High-contrast chromatic / bright micro-feature (e.g. eye glint, pink nose, bright accent on dark face)
+            if c_lab is None:
+                c_lab = rgb_to_lab(cell_rgb.astype(np.float32))
+            delta_e = np.linalg.norm(c_lab - maj_lab[r, c], axis=-1)
+            hi_m = fg_2d & (delta_e >= 34.0)
+            if check_fringe and detected_bg is not None and np.any(hi_m):
+                hi_m &= ~_chroma_fringe_mask(cell_rgb, detected_bg, max_luma=114.0)
+            hi_cnt = int(hi_m.sum())
+            if hi_cnt == 0 or (float(hi_cnt) / float(fg_count)) < 0.18:
+                continue
+
+            hi_px = cell_rgb[hi_m]
+            binned = (hi_px >> 3).astype(np.int32)
+            keys = (binned[:, 0] << 10) | (binned[:, 1] << 5) | binned[:, 2]
+            uniq, counts = np.unique(keys, return_counts=True)
+            top_idx = int(np.argmax(counts))
+            top_key = int(uniq[top_idx])
+            top_cnt = int(counts[top_idx])
+            a_ratio = float(top_cnt) / float(fg_count)
+            if not (0.18 <= a_ratio <= 0.55):
+                continue
+
+            cluster = hi_px[keys == top_key].astype(np.float32)
+            med = np.median(cluster, axis=0)
+            best = cluster[int(np.argmin(np.sum((cluster - med) ** 2, axis=1)))]
+            f_rgb = (int(best[0]), int(best[1]), int(best[2]))
+            f_lab = rgb_to_lab(np.array(f_rgb, dtype=np.float32))
+            if float(np.linalg.norm(f_lab - maj_lab[r, c])) < 34.0:
+                continue
+
+            # Locate center-of-mass of this specific dominant cluster inside the cell
+            cell_keys = ((cell_rgb[:, :, 0].astype(np.int32) >> 3) << 10) | ((cell_rgb[:, :, 1].astype(np.int32) >> 3) << 5) | (cell_rgb[:, :, 2].astype(np.int32) >> 3)
+            cl_2d = hi_m & (cell_keys == top_key)
+            ys, xs = np.where(cl_2d)
+            if len(xs) == 0:
+                continue
+            cx = float(xs.mean()) / float(max(1, cw - 1)) if cw > 1 else 0.5
+            cy = float(ys.mean()) / float(max(1, ch - 1)) if ch > 1 else 0.5
+
+            # Reject region-boundary bleed: if an adjacent opaque cell ALREADY has majority color ~F,
+            # especially in the direction COM leans, this is just an edge between two regions, not a micro-feature!
+            is_region_bleed = False
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < rows and 0 <= nc < cols and opaque[nr, nc]:
+                    if float(np.linalg.norm(maj_lab[nr, nc] - f_lab)) < 24.0:
+                        is_region_bleed = True
+                        break
+            if is_region_bleed:
+                continue
+
+            acc_energy[r, c] = a_ratio
+            acc_cand[r, c] = True
+            acc_com[r, c] = (cx, cy)
+            acc_rgb[r, c] = f_rgb
+            acc_lab[r, c] = f_lab
+
+    def _creates_solid_2x2(mask: np.ndarray, rr: int, cc: int, require_interior_peer: bool = True) -> bool:
+        for r0 in (rr - 1, rr):
+            for c0 in (cc - 1, cc):
+                if r0 < 0 or c0 < 0 or r0 + 1 >= rows or c0 + 1 >= cols:
+                    continue
+                ok = True
+                has_int_peer = False
+                for y in (r0, r0 + 1):
+                    for x in (c0, c0 + 1):
+                        if y == rr and x == cc:
+                            continue
+                        if not mask[y, x]:
+                            ok = False
+                            break
+                        if not is_ext[y, x]:
+                            has_int_peer = True
+                    if not ok:
+                        break
+                if ok and (not require_interior_peer or has_int_peer):
+                    return True
+        return False
+
+    preserved = 0
+
+    # --- Promote Track 1 (Dark micro-features) with COM bleed rejection + directional ridge NMS + 2x2 blob guard ---
+    surviving_dark: list[tuple[float, int, int]] = []
+    dy_idx, dx_idx = np.where(dark_cand)
+    for r, c in zip(dy_idx.tolist(), dx_idx.tolist()):
+        e = float(dark_energy[r, c])
+        cx, cy = float(dark_com[r, c, 0]), float(dark_com[r, c, 1])
+
+        # 1) Sub-cell COM bleed rejection against stronger cardinal neighbors & exterior outline
+        suppressed = False
+        lean_dirs: list[tuple[int, int]] = []
+        if cx < 0.36:
+            lean_dirs.append((0, -1))
+        elif cx > 0.64:
+            lean_dirs.append((0, 1))
+        if cy < 0.36:
+            lean_dirs.append((-1, 0))
+        elif cy > 0.64:
+            lean_dirs.append((1, 0))
+        for dr, dc in lean_dirs:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < cols:
+                ne = float(dark_energy[nr, nc])
+                if is_ext[nr, nc] or ne > e + 1e-4 or (abs(ne - e) <= 1e-4 and (nr, nc) < (r, c)):
+                    suppressed = True
+                    break
+        if suppressed:
+            continue
+
+        # Diagonal exterior corner bleed rejection
+        for dr, cond_y in ((-1, cy < 0.30), (1, cy > 0.70)):
+            if not cond_y:
+                continue
+            for dc, cond_x in ((-1, cx < 0.30), (1, cx > 0.70)):
+                if not cond_x:
+                    continue
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < rows and 0 <= nc < cols and is_ext[nr, nc]:
+                    suppressed = True
+                    break
+            if suppressed:
+                break
+        if suppressed:
+            continue
+
+        # 2) Directional ridge NMS: cannot be strictly outranked on BOTH horizontal and vertical axes
+        e_l = float(dark_energy[r, c - 1]) if c > 0 else 0.0
+        e_r = float(dark_energy[r, c + 1]) if c + 1 < cols else 0.0
+        e_u = float(dark_energy[r - 1, c]) if r > 0 else 0.0
+        e_d = float(dark_energy[r + 1, c]) if r + 1 < rows else 0.0
+        beaten_x = (e_l > e + 1e-4) or (e_r > e + 1e-4)
+        beaten_y = (e_u > e + 1e-4) or (e_d > e + 1e-4)
+        if beaten_x and beaten_y:
+            continue
+
+        surviving_dark.append((e, r, c))
+
+    # Promote strongest peaks first while preventing 2x2 solid dark interior blobs!
+    surviving_dark.sort(key=lambda item: (-item[0], item[1], item[2]))
+    is_dark_now = opaque & ((maj_luma <= 95.0) | is_ext)
+    for _e, r, c in surviving_dark:
+        if _creates_solid_2x2(is_dark_now, r, c, require_interior_peer=True):
+            continue
+        out[r, c] = dark_rgb[r, c]
+        is_dark_now[r, c] = True
+        preserved += 1
+
+    # --- Promote Track 2 (High-contrast chromatic / bright micro-features) with local peak NMS ---
+    surviving_acc: list[tuple[float, int, int]] = []
+    ay_idx, ax_idx = np.where(acc_cand)
+    for r, c in zip(ay_idx.tolist(), ax_idx.tolist()):
+        e = float(acc_energy[r, c])
+        f_lab = acc_lab[r, c]
+        cx, cy = float(acc_com[r, c, 0]), float(acc_com[r, c, 1])
+
+        suppressed = False
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < cols and acc_cand[nr, nc]:
+                if float(np.linalg.norm(acc_lab[nr, nc] - f_lab)) < 24.0:
+                    ne = float(acc_energy[nr, nc])
+                    leaning = (dc == -1 and cx < 0.36) or (dc == 1 and cx > 0.64) or (dr == -1 and cy < 0.36) or (dr == 1 and cy > 0.64)
+                    if ne > e + 1e-4 or (abs(ne - e) <= 1e-4 and (nr, nc) < (r, c)) or (leaning and ne >= e - 1e-4):
+                        suppressed = True
+                        break
+        if suppressed:
+            continue
+        surviving_acc.append((e, r, c))
+
+    surviving_acc.sort(key=lambda item: (-item[0], item[1], item[2]))
+    acc_promoted = np.zeros((rows, cols), dtype=bool)
+    for _e, r, c in surviving_acc:
+        if _creates_solid_2x2(acc_promoted, r, c, require_interior_peer=False):
+            continue
+        out[r, c] = acc_rgb[r, c]
+        acc_promoted[r, c] = True
+        preserved += 1
+
+    return out, preserved
+
+
+def _bright_run_len(bright_mask: np.ndarray, r: int, c: int, dr: int, dc: int, cap: int = 3) -> int:
+    """Measure contiguous bright pixel cross-section thickness along axis (dr, dc) through (r, c)."""
+    rows, cols = bright_mask.shape
+    if not bright_mask[r, c]:
+        return 0
+    total = 1
+    for sign in (-1, 1):
+        rr, cc = r + sign * dr, c + sign * dc
+        while 0 <= rr < rows and 0 <= cc < cols and bright_mask[rr, cc]:
+            total += 1
+            if total >= cap:
+                return cap
+            rr += sign * dr
+            cc += sign * dc
+    return total
+
+
+def _is_thin_structure_pixel(r: int, c: int, opaque_mask: np.ndarray, bright_mask: np.ndarray) -> bool:
+    """
+    Detect whether an exposed bright exterior pixel belongs to a thin <=2px structure (legs, feet,
+    arms, hands, ears, paws, thin ropes) so `reinforce` never eats narrow limbs into dark blocks!
+    """
+    rows, cols = opaque_mask.shape
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = r + dr, c + dc
+        is_exposed = (nr < 0 or nr >= rows or nc < 0 or nc >= cols) or (not opaque_mask[nr, nc])
+        if not is_exposed:
+            continue
+        # 1) Cross-section along the exposed normal axis <= 2px (e.g., 2px-wide vertical leg exposed on left/right)
+        if _bright_run_len(bright_mask, r, c, abs(dr), abs(dc), cap=3) <= 2:
+            return True
+        # 2) Tip of a thin <=2px limb (inward neighbor has narrow perpendicular bright cross-section <= 2px)
+        ir, ic = r - dr, c - dc
+        if 0 <= ir < rows and 0 <= ic < cols and bright_mask[ir, ic]:
+            if _bright_run_len(bright_mask, ir, ic, abs(dc), abs(dr), cap=3) <= 2:
+                return True
+    return False
 def _select_dark_medoid(pixels: np.ndarray, *, outline_max_luma: float) -> tuple[int, int, int]:
     """Pick the darkness-weighted dominant observed dark RGB without introducing interpolated colors."""
     binned = (pixels >> 3).astype(np.int32)
@@ -745,10 +1096,78 @@ def heal_sprite_outline(
                 rgb_work[add_mask] = outline_rgb
                 alpha_work[add_mask] = 255
     else:
-        # "reinforce": convert exposed bright exterior silhouette gaps in-place
-        pixels_healed = int(bright_ext.sum())
-        if pixels_healed > 0:
-            rgb_work[bright_ext] = outline_rgb
+        # "reinforce": heal thick-body outline gaps in-place, while protecting thin <=2px structures
+        # (legs, feet, arms, hands, ears, paws) from being eaten solid dark — wrapping them outward 1px when room exists!
+        bright_mask = a & (luma > outline_max_luma)
+        thick_mask = np.zeros_like(bright_ext)
+        thin_mask = np.zeros_like(bright_ext)
+        by, bx = np.where(bright_ext)
+        for r, c in zip(by.tolist(), bx.tolist()):
+            if _is_thin_structure_pixel(r, c, a, bright_mask):
+                thin_mask[r, c] = True
+            else:
+                thick_mask[r, c] = True
+
+        in_place_healed = int(thick_mask.sum())
+        if in_place_healed > 0:
+            rgb_work[thick_mask] = outline_rgb
+
+        # Locally wrap 1px outward around protected thin structures into existing in-bounds transparent 4-neighbors,
+        # while NEVER bridging narrow 1-2px transparent gaps between separate limbs (e.g., legs) into thick dark blocks!
+        outward_healed = 0
+        if np.any(thin_mask):
+            tm_pad = np.pad(thin_mask, 1, mode="constant", constant_values=False)
+            tm_dil = (
+                tm_pad[:-2, 1:-1]
+                | tm_pad[2:, 1:-1]
+                | tm_pad[1:-1, :-2]
+                | tm_pad[1:-1, 2:]
+            )
+            add_mask = (~a) & tm_dil
+            if np.any(add_mask):
+                h_cur, w_cur = a.shape
+                dark_orig = a & (luma <= outline_max_luma)
+                # Pass 1: Keep 1px transparent slits open whenever an adjacent opposite limb already has a dark edge
+                ay, ax = np.where(add_mask)
+                for r, c in zip(ay.tolist(), ax.tolist()):
+                    if (
+                        0 < c < w_cur - 1
+                        and a[r, c - 1]
+                        and a[r, c + 1]
+                        and (dark_orig[r, c - 1] or dark_orig[r, c + 1])
+                    ):
+                        add_mask[r, c] = False
+                        continue
+                    if (
+                        0 < r < h_cur - 1
+                        and a[r - 1, c]
+                        and a[r + 1, c]
+                        and (dark_orig[r - 1, c] or dark_orig[r + 1, c])
+                    ):
+                        add_mask[r, c] = False
+                        continue
+                # Pass 2: Prevent 2px solid dark bridges gluing two separate limbs across a 2px transparent gap
+                if np.any(add_mask):
+                    bridge_drop = np.zeros_like(add_mask)
+                    ay2, ax2 = np.where(add_mask)
+                    for r, c in zip(ay2.tolist(), ax2.tolist()):
+                        if c + 1 < w_cur and add_mask[r, c + 1]:
+                            if c > 0 and a[r, c - 1] and (c + 2 < w_cur and a[r, c + 2]):
+                                bridge_drop[r, c] = True
+                                bridge_drop[r, c + 1] = True
+                        if r + 1 < h_cur and add_mask[r + 1, c]:
+                            if r > 0 and a[r - 1, c] and (r + 2 < h_cur and a[r + 2, c]):
+                                bridge_drop[r, c] = True
+                                bridge_drop[r + 1, c] = True
+                    add_mask &= ~bridge_drop
+
+            outward_healed = int(add_mask.sum())
+            if outward_healed > 0:
+                rgb_work[add_mask] = outline_rgb
+                alpha_work[add_mask] = 255
+                a = alpha_work > 128
+
+        pixels_healed = in_place_healed + outward_healed
 
     # Step C: Neutralize residual chroma-key fringe tint along dark exterior edges
     fringe_fixed = 0
@@ -796,25 +1215,48 @@ def _trim_source_margins(
     *,
     tolerance_lab: float,
     explicit_bg_rgb: tuple[int, int, int] | None = None,
+    pad_px: int | None = None,
 ) -> tuple[int, int, int, int]:
-    """Detect tight foreground bounding box (x0, y0, x1, y1) on high-res source before grid sampling."""
+    """
+    Detect tight foreground bounding box (x0, y0, x1, y1) on high-res source before grid sampling.
+    Uses coarse scan + exact 1px-accurate refinement so symmetrical sprites never get asymmetric crop drift!
+    """
     h, w, _ = src_rgb_arr.shape
     if h < 8 or w < 8:
         return (0, 0, w, h)
     bg_rgb = np.array(explicit_bg_rgb if explicit_bg_rgb is not None else _infer_corner_bg_rgb(src_rgb_arr), dtype=np.float32)
     bg_lab = rgb_to_lab(bg_rgb)
+    thr = max(12.0, tolerance_lab)
     step = max(1, min(h, w) // 256)
     coarse = src_rgb_arr[::step, ::step]
     dists = np.linalg.norm(rgb_to_lab(coarse) - bg_lab, axis=-1)
-    fg = dists > max(12.0, tolerance_lab)
+    fg = dists > thr
     if not np.any(fg):
         return (0, 0, w, h)
     ys, xs = np.where(fg)
-    pad = max(2, step * 2)
-    x0 = max(0, int(xs.min()) * step - pad)
-    y0 = max(0, int(ys.min()) * step - pad)
-    x1 = min(w, (int(xs.max()) + 1) * step + pad)
-    y1 = min(h, (int(ys.max()) + 1) * step + pad)
+    margin = max(2, step * 2)
+    wx0 = max(0, int(xs.min()) * step - margin)
+    wy0 = max(0, int(ys.min()) * step - margin)
+    wx1 = min(w, (int(xs.max()) + 1) * step + margin)
+    wy1 = min(h, (int(ys.max()) + 1) * step + margin)
+
+    # Exact 1px refinement on the tight window so left/right & top/bottom bounds have zero stride drift!
+    win = src_rgb_arr[wy0:wy1, wx0:wx1]
+    win_fg = np.linalg.norm(rgb_to_lab(win) - bg_lab, axis=-1) > thr
+    if np.any(win_fg):
+        fys, fxs = np.where(win_fg)
+        ex0 = wx0 + int(fxs.min())
+        ey0 = wy0 + int(fys.min())
+        ex1 = wx0 + int(fxs.max()) + 1
+        ey1 = wy0 + int(fys.max()) + 1
+    else:
+        ex0, ey0, ex1, ey1 = wx0, wy0, wx1, wy1
+
+    pad = max(0, int(pad_px)) if pad_px is not None else margin
+    x0 = max(0, ex0 - pad)
+    y0 = max(0, ey0 - pad)
+    x1 = min(w, ex1 + pad)
+    y1 = min(h, ey1 + pad)
     return (x0, y0, x1, y1)
 
 
@@ -865,6 +1307,52 @@ def _place_on_canvas(sprite: Image.Image, canvas_w: int, canvas_h: int, *, ancho
     return canvas
 
 
+def _detect_mixel_warning(
+    src_rgba: Image.Image,
+    target_cols: int,
+    target_rows: int,
+    *,
+    min_cell: float,
+    max_cell: float,
+) -> str | None:
+    """
+    Warn when an explicit target grid (`--fit` / `-W` / `-H`) applies a non-integer fractional
+    resampling ratio (e.g. 0.72x or 1.27x) to a source image that already has a high-confidence
+    native pixel-art grid, which inherently causes mixels (warped eyes / asymmetric limb widths).
+    """
+    bw, bh = src_rgba.size
+    if min(bw, bh) < 24 or target_cols < 4 or target_rows < 4:
+        return None
+    native = detect_pixel_grid(src_rgba, min_cell=min_cell, max_cell=max_cell)
+    if native.confidence < 0.70 or native.cell_w < min_cell or native.cell_h < min_cell:
+        return None
+
+    nw = max(1, int(round(bw / native.cell_w)))
+    nh = max(1, int(round(bh / native.cell_h)))
+    if nw < 6 or nh < 6:
+        return None
+
+    sx = float(target_cols) / float(nw)
+    sy = float(target_rows) / float(nh)
+    scale = 0.5 * (sx + sy)
+
+    def _is_clean_ratio(s: float) -> bool:
+        return (
+            abs(s - 1.0) <= 0.06
+            or abs(s - 0.5) <= 0.05
+            or s <= 0.45
+            or (s >= 1.88 and abs(s - round(s)) <= 0.08)
+        )
+
+    if _is_clean_ratio(sx) and _is_clean_ratio(sy):
+        return None
+
+    return (
+        f"Fractional resample ({scale:.2f}x) from native {nw}x{nh} to {target_cols}x{target_rows} "
+        f"may distort 1px eyes/limbs (mixels); prefer native 1:1 grid (omit --fit) or generate source at target resolution."
+    )
+
+
 def convert_to_true_pixel_art(
     source: Image.Image,
     config: ConversionConfig | None = None,
@@ -883,6 +1371,7 @@ def convert_to_true_pixel_art(
     target_cols = cfg.target_cols
     target_rows = cfg.target_rows
 
+    fit_tight_cropped = False
     # Handle exact `--fit WxH` mode cleanly BEFORE sampling
     if fit_canvas is not None:
         cw, ch = int(fit_canvas[0]), int(fit_canvas[1])
@@ -891,10 +1380,12 @@ def convert_to_true_pixel_art(
                 src_rgb_arr,
                 tolerance_lab=cfg.bg_tolerance_lab,
                 explicit_bg_rgb=cfg.bg_color_rgb,
+                pad_px=0,
             )
             src_rgba = src_rgba.crop(box)
             src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
             src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
+            fit_tight_cropped = True
             pad = cfg.content_padding if min(cw, ch) >= 2 * cfg.content_padding + 6 else 0
             wrap_reserve = 1 if (cfg.heal_outline == "wrap" and min(cw, ch) >= 2 * (pad + 1) + 4) else 0
             avail_w = max(1, cw - 2 * (pad + wrap_reserve))
@@ -909,6 +1400,7 @@ def convert_to_true_pixel_art(
                 src_rgba = src_rgba.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
                 src_rgb_arr = np.asarray(src_rgba.convert("RGB"), dtype=np.uint8)
                 src_alpha_arr = np.asarray(src_rgba.getchannel("A"), dtype=np.uint8)
+                fit_tight_cropped = True
             pad = cfg.content_padding if min(cw, ch) >= 2 * cfg.content_padding + 6 else 0
             wrap_reserve = 1 if (cfg.heal_outline == "wrap" and min(cw, ch) >= 2 * (pad + 1) + 4) else 0
             avail_w = max(1, cw - 2 * (pad + wrap_reserve))
@@ -941,17 +1433,42 @@ def convert_to_true_pixel_art(
     elif target_rows and not target_cols:
         target_cols = max(1, int(round(target_rows * w / float(max(1, h)))))
 
+    mixel_warning: str | None = None
     if target_cols and target_rows:
-        grid = optimize_grid_phase(
-            src_rgba,
-            target_cols=target_cols,
-            target_rows=target_rows,
-        )
+        if (cfg.preset or "sprite").strip().lower() != "photo":
+            mixel_warning = _detect_mixel_warning(
+                src_rgba,
+                int(target_cols),
+                int(target_rows),
+                min_cell=cfg.min_cell,
+                max_cell=cfg.max_cell,
+            )
+        if fit_tight_cropped:
+            # Symmetric center-aligned grid mapping on exact tight bbox prevents asymmetric left/right foot clipping!
+            grid = DetectedGrid(
+                cell_w=w / float(target_cols),
+                cell_h=h / float(target_rows),
+                offset_x=0.0,
+                offset_y=0.0,
+                cols=int(target_cols),
+                rows=int(target_rows),
+                confidence=1.0,
+            )
+        else:
+            grid = optimize_grid_phase(
+                src_rgba,
+                target_cols=target_cols,
+                target_rows=target_rows,
+            )
     else:
         grid = detect_pixel_grid(src_rgba, min_cell=cfg.min_cell, max_cell=cfg.max_cell)
 
     out_rgb = np.zeros((grid.rows, grid.cols, 3), dtype=np.uint8)
     out_alpha = np.full((grid.rows, grid.cols), 255, dtype=np.uint8)
+
+    # Separate 1px exterior contour preservation from interior micro-feature preservation when preserve_features=True!
+    separate_outline_and_features = bool(cfg.preserve_features and cfg.remove_background)
+    stage1_outline_boost = bool(cfg.outline_boost and not separate_outline_and_features)
 
     for r in range(grid.rows):
         y0 = max(0, int(round(grid.offset_y + r * grid.cell_h)))
@@ -968,7 +1485,7 @@ def convert_to_true_pixel_art(
             out_rgb[r, c] = _sample_cell_color(
                 src_rgb_arr[y0:y1, x0:x1],
                 core_fraction=cfg.core_fraction,
-                outline_boost=cfg.outline_boost,
+                outline_boost=stage1_outline_boost,
                 outline_dark_luma=cfg.outline_dark_luma,
                 outline_ratio_threshold=cfg.outline_ratio_threshold,
                 cell_alpha=cell_a,
@@ -976,6 +1493,7 @@ def convert_to_true_pixel_art(
 
     detected_bg: tuple[int, int, int] | None = cfg.bg_color_rgb
     despilled_count = 0
+    preserved_features_count = 0
     if cfg.remove_background and not has_existing_alpha:
         out_alpha, detected_bg = _flood_fill_remove_background(
             out_rgb,
@@ -990,8 +1508,49 @@ def convert_to_true_pixel_art(
             dists_key = np.linalg.norm(rgb_to_lab(out_rgb) - key_lab, axis=-1)
             out_alpha = np.where(dists_key <= cfg.bg_tolerance_lab, 0, out_alpha).astype(np.uint8)
 
-        if cfg.despill and detected_bg is not None:
-            out_rgb, despilled_count = _despill_chroma_fringe(out_rgb, out_alpha, detected_bg)
+    if separate_outline_and_features and np.any(out_alpha > 128):
+        opaque_now = out_alpha > 128
+        # Stage 1b: Apply outline_boost strictly on the 1px exterior silhouette ring (never thickens ring-2;
+        # skipped on bright exterior pixels in `wrap` mode so thin 1px ropes/fences never shrink inward!)
+        if cfg.outline_boost and np.any(out_alpha == 0):
+            is_ext_s1 = _exterior_silhouette_mask(opaque_now)
+            ext_bg_lab = rgb_to_lab(np.array(detected_bg, dtype=np.float32)) if (detected_bg is not None and not has_existing_alpha) else None
+            bright_s1 = opaque_now & (_rgb_luma(out_rgb) > cfg.outline_max_luma) if cfg.heal_outline == "wrap" else None
+            ey, ex = np.where(is_ext_s1)
+            for r, c in zip(ey.tolist(), ex.tolist()):
+                if bright_s1 is not None and bright_s1[r, c]:
+                    continue
+                y0 = max(0, int(round(grid.offset_y + r * grid.cell_h)))
+                y1 = min(h, max(y0 + 1, int(round(grid.offset_y + (r + 1) * grid.cell_h))))
+                x0 = max(0, int(round(grid.offset_x + c * grid.cell_w)))
+                x1 = min(w, max(x0 + 1, int(round(grid.offset_x + (c + 1) * grid.cell_w))))
+                cell_a = src_alpha_arr[y0:y1, x0:x1] if has_existing_alpha else None
+                out_rgb[r, c] = _sample_cell_color(
+                    src_rgb_arr[y0:y1, x0:x1],
+                    core_fraction=cfg.core_fraction,
+                    outline_boost=True,
+                    outline_dark_luma=cfg.outline_dark_luma,
+                    outline_ratio_threshold=cfg.outline_ratio_threshold,
+                    cell_alpha=cell_a,
+                    exclude_bg_lab=ext_bg_lab,
+                    bg_tolerance_lab=cfg.bg_tolerance_lab,
+                )
+
+        # Stage 1c: Rescue strictly interior compact high-contrast micro-features (eyes, glasses, smiles, sparkles)
+        out_rgb, preserved_features_count = _preserve_interior_features(
+            src_rgb_arr,
+            src_alpha_arr,
+            has_existing_alpha=has_existing_alpha,
+            grid=grid,
+            out_rgb=out_rgb,
+            out_alpha=out_alpha,
+            detected_bg=detected_bg,
+            bg_tolerance_lab=cfg.bg_tolerance_lab,
+            despill=cfg.despill,
+        )
+
+    if cfg.remove_background and not has_existing_alpha and cfg.despill and detected_bg is not None:
+        out_rgb, despilled_count = _despill_chroma_fringe(out_rgb, out_alpha, detected_bg)
 
     if cfg.clean_orphans and cfg.remove_background:
         out_rgb, out_alpha = _clean_orphan_pixels(out_rgb, out_alpha)
@@ -1064,7 +1623,9 @@ def convert_to_true_pixel_art(
         opaque_pixels=int(len(opaque_px)),
         reference_crop=ref_crop,
         despilled_pixels=despilled_count + heal_stats.fringe_fixed,
+        preserved_feature_pixels=preserved_features_count,
         healed_outline_pixels=heal_stats.pixels_healed,
         healed_fringe_pixels=heal_stats.fringe_fixed,
         detected_outline_hex=heal_stats.outline_hex,
+        mixel_warning=mixel_warning,
     )

@@ -336,11 +336,13 @@ def test_layered_config_precedence_and_init_config(tmp_path: Path) -> None:
 
     # Switching between presets with an init-config pixelforge.json preserves null preset inheritance
     raw_cfg = json.loads(ws_cfg.read_text(encoding="utf-8"))
+    assert raw_cfg["preserve_features"] is None
     assert raw_cfg["heal_outline"] is None
     assert raw_cfg["outline_max_luma"] is None
     assert raw_cfg["outline_color"] == "auto"
 
     r_sprite = load_resolved_settings(cwd=ws, overrides={"preset": "sprite"})
+    assert r_sprite.values["preserve_features"] is True
     assert r_sprite.values["heal_outline"] == "reinforce"
     assert r_sprite.values["outline_luma"] == 76.0
     assert r_sprite.values["outline_ratio"] == 0.18
@@ -349,10 +351,13 @@ def test_layered_config_precedence_and_init_config(tmp_path: Path) -> None:
     for no_heal_preset in ("lineless", "icon", "tile", "scene", "photo"):
         r_p = load_resolved_settings(cwd=ws, overrides={"preset": no_heal_preset})
         assert r_p.values["heal_outline"] == "off", f"Expected heal_outline='off' for {no_heal_preset}"
+        expected_pf = no_heal_preset == "icon"
+        assert r_p.values["preserve_features"] is expected_pf
 
     r_icon = load_resolved_settings(cwd=ws, overrides={"preset": "icon"})
     assert r_icon.values["outline_luma"] == 68.0
     assert r_icon.values["outline_ratio"] == 0.30
+    assert r_icon.values["preserve_features"] is True
 
 
 def test_warm_mid_dark_outline_preservation_without_darkening_interior() -> None:
@@ -640,6 +645,281 @@ def test_existing_alpha_transparent_zero_pixels_never_vote_as_black_outline() ->
     assert res.detected_outline_hex == "#3b2319"
 
 
+def test_preserve_features_rescues_half_shifted_1px_eyes_without_2x2_bloat_or_thick_outline() -> None:
+    """Half-cell shifted 1x1 dark eyes survive as crisp 1x1 (never vanish, never bloat to 2x2) and outer contour stays 1px!"""
+    # Build a 10x10 sprite at 10px/cell (100x100) on neon green #00FF00, fit into 10x10 (offset=0,0):
+    # White face with 12px-thick outer outline (bleeds 20% into ring-2 interior cells!)
+    # plus TWO shifted dark eyes straddling cell boundaries so core majority voting misses them!
+    cell = 10
+    n = 10
+    arr = np.zeros(((n + 2) * cell, (n + 2) * cell, 3), dtype=np.uint8)
+    arr[:, :] = (0, 255, 0)
+    outline = (58, 36, 24)
+    white = (252, 250, 246)
+
+    # 10x10 subject occupies pixels [10..110, 10..110]
+    sub = np.full((n * cell, n * cell, 3), white, dtype=np.uint8)
+    # 12px-thick outer outline (10px in exterior ring + 2px = 20% bleed into ring-2!)
+    sub[: cell + 2, :] = outline
+    sub[n * cell - cell - 2 :, :] = outline
+    sub[:, : cell + 2] = outline
+    sub[:, n * cell - cell - 2 :] = outline
+
+    # Two shifted dark eyes placed along cell boundary so inner 52% core [2..8] is >60% white:
+    # Left eye: y=[40..44] (top 4 rows of cell row 4), x=[27..35] -> cell (4,2) gets 3x4=12%, cell (4,3) gets 5x4=20%
+    sub[40:44, 27:35] = outline
+    # Right eye: y=[40..44], x=[57..65] -> cell (4,5) gets 3x4=12%, cell (4,6) gets 5x4=20%
+    sub[40:44, 57:65] = outline
+    arr[cell : (n + 1) * cell, cell : (n + 1) * cell] = sub
+
+    src = Image.fromarray(arr, mode="RGB")
+
+    # Sanity check: with preserve_features=False & outline_boost=False, shifted eyes vanish!
+    res_off = convert_to_true_pixel_art(
+        src,
+        ConversionConfig(
+            preset="sprite",
+            fit_canvas=(n, n),
+            content_padding=0,
+            bg_color_rgb=(0, 255, 0),
+            outline_boost=False,
+            preserve_features=False,
+        ),
+    )
+    off_arr = np.asarray(res_off.image)
+    off_face_luma = 0.299 * off_arr[2:8, 2:8, 0] + 0.587 * off_arr[2:8, 2:8, 1] + 0.114 * off_arr[2:8, 2:8, 2]
+    assert int((off_face_luma < 95).sum()) == 0, "Sanity check: shifted eyes should vanish under plain majority voting"
+
+    # With default v1.0.3 sprite preset (preserve_features=True): BOTH eyes rescued as crisp 1x1, ring-2 outline NOT thickened!
+    res_on = convert_to_true_pixel_art(
+        src,
+        ConversionConfig(
+            preset="sprite",
+            fit_canvas=(n, n),
+            content_padding=0,
+            bg_color_rgb=(0, 255, 0),
+        ),
+    )
+    assert res_on.preserved_feature_pixels == 2
+    on_arr = np.asarray(res_on.image)
+    on_luma = 0.299 * on_arr[:, :, 0] + 0.587 * on_arr[:, :, 1] + 0.114 * on_arr[:, :, 2]
+
+    # Exactly 2 crisp 1x1 dark eye pixels in the face interior (neither vanished nor bloated to 2x2!)
+    assert int((on_luma[2:8, 2:8] < 95).sum()) == 2
+    assert on_luma[4, 3] < 95 and on_luma[4, 6] < 95
+    assert on_luma[4, 2] > 200 and on_luma[4, 5] > 200  # weaker bleed twins suppressed!
+
+    # Ring-2 interior cells (row 1, row 8, col 1, col 8) MUST remain bright white (1px thin outer outline, NEVER 2px!)
+    assert on_luma[1, 4] > 200 and on_luma[8, 4] > 200
+    assert on_luma[4, 1] > 200 and on_luma[4, 8] > 200
+
+
+def test_preserve_features_rescues_high_contrast_bright_accent_on_dark_face() -> None:
+    """High-contrast bright eye glint / cyan sparkle inside a dark face survives majority voting via --preserve-features."""
+    cell = 10
+    n = 10
+    arr = np.zeros(((n + 2) * cell, (n + 2) * cell, 3), dtype=np.uint8)
+    arr[:, :] = (255, 0, 255)
+    dark_face = (32, 26, 48)
+    bright_glint = (110, 245, 255)  # high-contrast cyan glint (DeltaE >> 34)
+
+    sub = np.full((n * cell, n * cell, 3), dark_face, dtype=np.uint8)
+    # Paint a 5x5 bright glint inside cell (4, 4) covering 25% of cell, off-center so core majority is dark_face!
+    sub[4 * cell + 5 : 4 * cell + 10, 4 * cell + 5 : 4 * cell + 10] = bright_glint
+    arr[cell : (n + 1) * cell, cell : (n + 1) * cell] = sub
+
+    src = Image.fromarray(arr, mode="RGB")
+    res = convert_to_true_pixel_art(
+        src,
+        ConversionConfig(
+            preset="sprite",
+            fit_canvas=(n, n),
+            content_padding=0,
+            bg_color_rgb=(255, 0, 255),
+            preserve_features=True,
+        ),
+    )
+    out = np.asarray(res.image)
+    assert res.preserved_feature_pixels >= 1
+    assert int(out[4, 4, 1]) > 200 and int(out[4, 4, 2]) > 200
+
+
+def test_reinforce_thin_structure_guard_protects_narrow_2px_legs_from_being_eaten_dark() -> None:
+    """Thin 2px bright legs/shoes must NOT be overwritten solid dark by heal_outline='reinforce'."""
+    outline = (59, 35, 25)
+    dress = (115, 165, 145)
+    skin = (248, 214, 184)
+    shoe = (168, 108, 68)
+
+    # 16x16 RGBA sprite: wide 8x6 torso/dress (rows 2..7, cols 4..11) + TWO narrow 2px-wide skin legs + shoes (rows 8..11)!
+    rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+    alpha = np.zeros((16, 16), dtype=np.uint8)
+    for r in range(2, 8):
+        for c in range(4, 12):
+            alpha[r, c] = 255
+            rgb[r, c] = outline if (r == 2 or c in (4, 11)) else dress
+    # Left leg at cols 5..6, right leg at cols 9..10 (2px wide each, exposed to transparent on left & right!)
+    for r in range(8, 12):
+        for c in (5, 6, 9, 10):
+            alpha[r, c] = 255
+            rgb[r, c] = skin if r < 10 else shoe
+
+    healed_rgb, healed_alpha, stats = heal_sprite_outline(
+        rgb,
+        alpha,
+        mode="reinforce",
+        outline_color="auto",
+    )
+    assert stats.outline_hex == "#3b2319"
+    # Skin legs (rows 8..9) and shoes (rows 10..11) MUST stay bright (NOT eaten into dark outline!)
+    for r in (8, 9):
+        for c in (5, 6, 9, 10):
+            assert tuple(int(v) for v in healed_rgb[r, c]) == skin
+            assert int(healed_alpha[r, c]) == 255
+    for r in (10, 11):
+        for c in (5, 6, 9, 10):
+            assert tuple(int(v) for v in healed_rgb[r, c]) == shoe
+    # Crisp 1px dark outline wrapped outward around the outer edges & soles of the narrow legs!
+    assert tuple(int(v) for v in healed_rgb[9, 4]) == outline and int(healed_alpha[9, 4]) == 255
+    assert tuple(int(v) for v in healed_rgb[9, 11]) == outline and int(healed_alpha[9, 11]) == 255
+    assert tuple(int(v) for v in healed_rgb[12, 5]) == outline and int(healed_alpha[12, 5]) == 255
+    assert tuple(int(v) for v in healed_rgb[12, 10]) == outline and int(healed_alpha[12, 10]) == 255
+    # Inner 2px gap between the two legs (cols 7..8) MUST stay open (never fused into a 2px dark bridge!)
+    assert int(healed_alpha[9, 7]) == 0 and int(healed_alpha[9, 8]) == 0
+
+    # Also verify a 1px transparent slit between a dark inner leg outline and opposite bright leg stays open!
+    rgb2 = np.zeros((10, 12, 3), dtype=np.uint8)
+    alpha2 = np.zeros((10, 12), dtype=np.uint8)
+    # Row 3..6: left leg `# L #` at cols 2..4, 1px gap `.` at col 5, right leg `L L #` at cols 6..8
+    for r in range(3, 7):
+        for c, col in ((2, outline), (3, skin), (4, outline), (6, skin), (7, skin), (8, outline)):
+            rgb2[r, c] = col
+            alpha2[r, c] = 255
+    _, h_a2, _ = heal_sprite_outline(rgb2, alpha2, mode="reinforce", outline_color="auto")
+    assert int(h_a2[4, 5]) == 0, "1px transparent gap between legs must NOT be plugged into a 2px solid dark bridge"
+
+
+def test_mixel_warning_flags_fractional_resampling_but_stays_silent_at_native_1to1() -> None:
+    """High-confidence native pixel art resampled at fractional scale (e.g. 1.27x / 0.72x) emits mixel_warning; 1:1 stays None."""
+    # Build crisp native 22x26 pixel sprite at 20px/cell (440x520) on solid green bg
+    base = Image.new("RGB", (22, 26), (0, 255, 0))
+    px = base.load()
+    assert px is not None
+    for y in range(26):
+        for x in range(22):
+            if y in (0, 25) or x in (0, 21):
+                px[x, y] = (46, 28, 20)
+            else:
+                px[x, y] = (238, 194, 146) if (x + y) % 2 == 0 else (220, 170, 120)
+    up = base.resize((22 * 20, 26 * 20), Image.Resampling.NEAREST)
+    canvas = Image.new("RGB", (600, 640), (0, 255, 0))
+    canvas.paste(up, (80, 60))
+
+    # 1) Native 1:1 (no --fit) -> ZERO mixel warning!
+    r_native = convert_to_true_pixel_art(
+        canvas,
+        ConversionConfig(preset="sprite", bg_color_rgb=(0, 255, 0), content_padding=0),
+    )
+    assert r_native.image.size == (22, 26)
+    assert r_native.mixel_warning is None
+
+    # 2) Exact 1:1 --fit 22x26 -> ZERO mixel warning!
+    r_exact = convert_to_true_pixel_art(
+        canvas,
+        ConversionConfig(preset="sprite", fit_canvas=(22, 26), content_padding=0, bg_color_rgb=(0, 255, 0)),
+    )
+    assert r_exact.mixel_warning is None
+
+    # 3) Fractional 1.27x stretch (--fit 28x32) -> MUST emit clear mixel_warning!
+    r_frac = convert_to_true_pixel_art(
+        canvas,
+        ConversionConfig(preset="sprite", fit_canvas=(28, 32), content_padding=0, bg_color_rgb=(0, 255, 0)),
+    )
+    assert r_frac.mixel_warning is not None
+    assert "Fractional resample" in r_frac.mixel_warning
+    assert "22x26" in r_frac.mixel_warning
+
+    # 4) Fractional 0.73x shrink (--fit 16x19) -> MUST also emit mixel_warning!
+    r_shrink = convert_to_true_pixel_art(
+        canvas,
+        ConversionConfig(preset="sprite", fit_canvas=(16, 19), content_padding=0, bg_color_rgb=(0, 255, 0)),
+    )
+    assert r_shrink.mixel_warning is not None
+    assert "Fractional resample" in r_shrink.mixel_warning
+
+
+def test_symmetric_fit_preserves_balanced_boots_without_one_sided_stick_clipping() -> None:
+    """Symmetrical sprite with left/right boots resized via non-integer --fit stays mirror-symmetric (zero broken foot!)."""
+    # Build a symmetric 30x40 native character on 512x512 green bg with symmetrical 4x4 dark boots at bottom
+    base = Image.new("RGB", (30, 40), (0, 255, 0))
+    px = base.load()
+    assert px is not None
+    outline = (45, 28, 20)
+    coat = (155, 95, 58)
+    pants = (72, 68, 72)
+    boot = (82, 46, 28)
+
+    for y in range(2, 34):
+        for x in range(4, 26):
+            px[x, y] = outline if (y == 2 or x in (4, 25)) else (coat if y < 26 else pants)
+    # Symmetrical left boot (x=7..12, y=34..39) and right boot (x=17..22, y=34..39)
+    for y in range(34, 40):
+        for x in list(range(7, 13)) + list(range(17, 23)):
+            is_b = y == 39 or x in (7, 12, 17, 22)
+            px[x, y] = outline if is_b else boot
+
+    up = base.resize((30 * 11, 40 * 11), Image.Resampling.NEAREST)
+    canvas = Image.new("RGB", (512, 512), (0, 255, 0))
+    canvas.paste(up, (91, 36))  # Deliberately odd asymmetric placement on canvas!
+
+    for fit_sz in ((28, 32), (22, 26)):
+        res = convert_to_true_pixel_art(
+            canvas,
+            ConversionConfig(
+                preset="sprite",
+                fit_canvas=fit_sz,
+                content_padding=0,
+                bg_color_rgb=(0, 255, 0),
+            ),
+        )
+        arr = np.asarray(res.image)
+        alpha = arr[:, :, 3] > 0
+        ys, xs = np.where(alpha)
+        # Check bottom 2 opaque rows: left half and right half MUST have identical opaque pixel counts (zero broken foot!)
+        y_bot = int(ys.max())
+        mid = fit_sz[0] // 2
+        for r in (y_bot - 1, y_bot):
+            left_cnt = int(alpha[r, :mid].sum())
+            right_cnt = int(alpha[r, mid:].sum())
+            assert left_cnt >= 2 and right_cnt >= 2, f"Boot shrank to stick at fit={fit_sz} row={r}: L={left_cnt}, R={right_cnt}"
+            assert left_cnt == right_cnt, f"Asymmetric boots at fit={fit_sz} row={r}: L={left_cnt}, R={right_cnt}"
+
+
+def test_grid_detect_subharmonic_guard_prefers_fundamental_period_on_padded_drifted_sprite() -> None:
+    """Wide-margin sprite with slight non-integer scale must NOT split into a 1/2 sub-harmonic period."""
+    base = Image.new("RGB", (16, 16), (0, 255, 0))
+    px = base.load()
+    assert px is not None
+    for y in range(2, 14):
+        for x in range(2, 14):
+            if y in (2, 13) or x in (2, 13):
+                px[x, y] = (45, 28, 20)
+            elif (x, y) in ((6, 6), (9, 6)):
+                px[x, y] = (35, 22, 16)
+            else:
+                px[x, y] = (240, 180, 110) if y < 8 else (245, 235, 210)
+    up = base.resize((16 * 25, 16 * 25), Image.Resampling.NEAREST)
+    # Slight non-integer drift (~25.35px cells) centered on a 1024x1024 solid canvas
+    up = up.resize((int(16 * 25.35), int(16 * 25.35)), Image.Resampling.BILINEAR)
+    bg = Image.new("RGB", (1024, 1024), (0, 255, 0))
+    bg.paste(up, ((1024 - up.width) // 2, (1024 - up.height) // 2))
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=0.8))
+
+    grid = detect_pixel_grid(bg, min_cell=3.0, max_cell=72.0)
+    assert abs(grid.cell_w - 25.35) <= 1.2, f"Sub-harmonic failure: expected ~25.35, got {grid.cell_w}"
+    assert abs(grid.cell_h - 25.35) <= 1.2
+
+
 def test_patcher_all_operations_including_mirror_symmetry() -> None:
     base = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
     base.putpixel((1, 2), (0xE6, 0xA4, 0x35, 255))
@@ -674,7 +954,8 @@ def test_cli_end_to_end_doctor_palettes_init_convert_patch_slice(tmp_path: Path)
     doc = subprocess.run([py, str(RUN_PY), "doctor"], capture_output=True, text=True, check=True)
     doc_data = json.loads(doc.stdout)
     assert doc_data["status"] == "ok"
-    assert doc_data["version"] == __version__ == "1.0.2"
+    assert doc_data["version"] == __version__ == "1.0.3"
+    assert doc_data["effective_defaults"]["preserve_features"] is True
     assert doc_data["effective_defaults"]["heal_outline"] == "reinforce"
     assert doc_data["effective_defaults"]["outline_luma"] == 76.0
     assert doc_data["effective_defaults"]["outline_ratio"] == 0.18
@@ -714,7 +995,8 @@ def test_cli_end_to_end_doctor_palettes_init_convert_patch_slice(tmp_path: Path)
     assert conv_data["size"] == [24, 24]
     assert out_path.exists() and sheet_path.exists() and tile_path.exists()
     assert Path(conv_data["preview"]).exists()
-    assert Image.open(conv_data["preview"]).size == (96, 96)
+    with Image.open(conv_data["preview"]) as prev_im:
+        assert prev_im.size == (96, 96)
 
     # 5. patch (including UTF-8 BOM JSON from Windows PowerShell + --sheet WITHOUT --reference!)
     pj = tmp_path / "fix.json"
@@ -728,7 +1010,8 @@ def test_cli_end_to_end_doctor_palettes_init_convert_patch_slice(tmp_path: Path)
     )
     p_data = json.loads(p_proc.stdout)
     assert p_data["critic_sheet"] == str(patch_sheet) and patch_sheet.exists()
-    assert Image.open(out_path).convert("RGBA").getpixel((0, 0)) == (255, 255, 255, 255)
+    with Image.open(out_path) as out_im:
+        assert out_im.convert("RGBA").getpixel((0, 0)) == (255, 255, 255, 255)
 
     # 6. export_critic_sheet=true in config auto-generates <stem>_critic.png (unless --no-sheet!)
     auto_cfg = tmp_path / "auto_sheet.json"
@@ -767,7 +1050,27 @@ def test_cli_end_to_end_doctor_palettes_init_convert_patch_slice(tmp_path: Path)
     assert wrap_data["size"] == [24, 24]
     assert wrap_data["heal_outline"] == "wrap"
     assert wrap_data["detected_outline"] == "#3b2319"
+    assert wrap_data["preserve_features"] is True
+    assert "preserved_feature_pixels" in wrap_data
+    assert "mixel_warning" in wrap_data
     assert wrap_out.exists()
+
+    # 9. CLI convert with explicit --no-preserve-features
+    nopf_out = tmp_path / "nopf_out.png"
+    nopf_proc = subprocess.run(
+        [
+            py, str(RUN_PY), "convert", str(src_path),
+            "-o", str(nopf_out),
+            "--preset", "sprite",
+            "--no-preserve-features",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    nopf_data = json.loads(nopf_proc.stdout)
+    assert nopf_data["preserve_features"] is False
+    assert nopf_data["preserved_feature_pixels"] == 0
 
 
 def test_plugin_manifest_skill_logo_examples_and_zero_private_leaks() -> None:
@@ -805,7 +1108,8 @@ def test_plugin_manifest_skill_logo_examples_and_zero_private_leaks() -> None:
     assert not logo_rel.startswith(("http://", "https://", "/", "\\"))
     logo_path = PLUGIN_ROOT / logo_rel
     assert logo_path.is_file()
-    logo_img = Image.open(logo_path).convert("RGBA")
+    with Image.open(logo_path) as raw_logo:
+        logo_img = raw_logo.convert("RGBA")
     assert logo_img.width == logo_img.height and logo_img.width >= 128
     assert int(np.asarray(logo_img)[:, :, 3].min()) == 0  # transparent background!
 

@@ -63,6 +63,7 @@ def slice_sprite_sheet(
                 outline_boost=config.outline_boost,
                 outline_dark_luma=config.outline_dark_luma,
                 outline_ratio_threshold=config.outline_ratio_threshold,
+                preserve_features=config.preserve_features,
                 heal_outline=config.heal_outline,
                 outline_color=config.outline_color,
                 outline_max_luma=config.outline_max_luma,

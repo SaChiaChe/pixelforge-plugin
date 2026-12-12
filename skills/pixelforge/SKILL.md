@@ -75,10 +75,15 @@ python "<SKILL_DIR>/scripts/run.py" convert input.png \
   --sheet critic_sheet.png
 ```
 
-> **Automatic 1px Outer Contour Integrity (`--heal-outline`)**:
-> - The `sprite` preset automatically enables `--heal-outline reinforce` with `--outline-color auto` (dynamically inferring the sprite's own contour color — black, deep navy, warm brown, or dark plum — without hardcoding any palette) and neutralizes residual edge chroma fringes for any active `--bg-hex` when `--despill` is on.
-> - For thin 1px–2px structures (ropes, swords, fences, bridges) that should never shrink inward, pass `--heal-outline wrap` to pad and draw the 1px outer contour into transparent neighbors.
-> - Override contour color or gap threshold with `--outline-color "#RRGGBB"` and `--outline-max-luma <float>` (default `86.0`), or disable with `--heal-outline off`. Presets `lineless`, `icon`, `tile`, `scene`, and `photo` default to `--heal-outline off`.
+> **Avoid Mixels (Fractional Resampling Warning)**:
+> - Whenever possible, extract AI pixel-art sprites at their **native 1:1 pixel grid** (omit `--fit` / `-W` / `-H` so `grid_detect` locks 1:1), or prompt the image generator directly at your desired target resolution!
+> - If `--fit` forces a non-integer resampling ratio (e.g., `0.73x` or `1.27x`) onto crisp native pixel art, `convert` emits a `mixel_warning` field in its JSON output warning that 1px eyes or symmetrical limbs may warp unevenly.
+
+> **Automatic 1px Outer Contour Integrity (`--heal-outline`) & Micro-Feature Preservation (`--preserve-features`)**:
+> - The `sprite` preset automatically enables `--preserve-features` (and `icon` enables it too) plus `--heal-outline reinforce` with `--outline-color auto` (dynamically inferring the sprite's own contour color — black, deep navy, warm brown, or dark plum — without hardcoding any palette) and neutralizes residual edge chroma fringes for any active `--bg-hex` when `--despill` is on.
+> - `--preserve-features` cleanly separates the 1px outer silhouette contour from strictly interior high-contrast micro-features (1×1 / 1×2 eyes, thin glasses frames, smiles, bright eye glints, tiny noses) using CIELAB contrast, center-of-mass bleed rejection, directional non-maximum suppression, and a 2×2 blob guard — preventing both vanished eyes and chunky 2px outlines on tiny sprites.
+> - `--heal-outline reinforce` includes a Thin-Structure Guard that protects narrow ≤2px limbs (legs, shoes, hands, ears, paws) from being overwritten solid dark, locally wrapping their contour outward 1px when room exists. For thin 1px–2px structures (ropes, swords, fences, bridges) that should always pad outward, pass `--heal-outline wrap`.
+> - Override contour color or gap threshold with `--outline-color "#RRGGBB"` and `--outline-max-luma <float>` (default `86.0`), or disable features/healing with `--no-preserve-features` / `--heal-outline off`. Presets `lineless`, `tile`, `scene`, and `photo` default to `--no-preserve-features` and `--heal-outline off`.
 
 Seamless tile (also renders a 3x3 tiling verification image):
 

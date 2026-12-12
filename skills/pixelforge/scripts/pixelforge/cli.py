@@ -54,6 +54,8 @@ def _build_conversion_config(args: argparse.Namespace):
         overrides["despill"] = args.despill
     if getattr(args, "outline_boost", None) is not None:
         overrides["outline_boost"] = args.outline_boost
+    if getattr(args, "preserve_features", None) is not None:
+        overrides["preserve_features"] = args.preserve_features
     if getattr(args, "remove_background", None) is not None:
         overrides["remove_background"] = args.remove_background
     if getattr(args, "trim", None) is not None:
@@ -100,6 +102,7 @@ def _build_conversion_config(args: argparse.Namespace):
         outline_boost=bool(v.get("outline_boost", True)),
         outline_dark_luma=float(v.get("outline_luma") if v.get("outline_luma") is not None else 76.0),
         outline_ratio_threshold=float(v.get("outline_ratio") if v.get("outline_ratio") is not None else 0.18),
+        preserve_features=bool(v.get("preserve_features", False)),
         heal_outline=str(v.get("heal_outline") or "off"),
         outline_color=str(v.get("outline_color") or "auto"),
         outline_max_luma=float(v.get("outline_max_luma") if v.get("outline_max_luma") is not None else 86.0),
@@ -199,10 +202,13 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 "palette": res.palette_hex,
                 "opaque_pixels": res.opaque_pixels,
                 "despilled_pixels": res.despilled_pixels,
+                "preserve_features": bool(cfg.preserve_features),
+                "preserved_feature_pixels": res.preserved_feature_pixels,
                 "heal_outline": cfg.heal_outline,
                 "detected_outline": res.detected_outline_hex,
                 "healed_outline_pixels": res.healed_outline_pixels,
                 "healed_fringe_pixels": res.healed_fringe_pixels,
+                "mixel_warning": res.mixel_warning,
                 "loaded_configs": loaded_cfgs,
             },
             ensure_ascii=False,
@@ -403,6 +409,8 @@ def _add_shared_conversion_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-despill", dest="despill", action="store_false", help="Disable edge chroma despill")
     p.add_argument("--outline-boost", dest="outline_boost", action="store_true", default=None, help="Preserve 1px dark contour outlines")
     p.add_argument("--no-outline-boost", dest="outline_boost", action="store_false", help="Disable dark outline boosting (for lineless/dark styles)")
+    p.add_argument("--preserve-features", dest="preserve_features", action="store_true", default=None, help="Preserve compact high-contrast interior micro-features (eyes, glasses, smiles, glints) without thickening outlines")
+    p.add_argument("--no-preserve-features", dest="preserve_features", action="store_false", help="Disable interior micro-feature preservation")
     p.add_argument("--keep-bg", dest="remove_background", action="store_false", default=None, help="Keep full opaque background (no alpha cutout)")
     p.add_argument("--remove-bg", dest="remove_background", action="store_true", help="Remove background to transparent alpha")
     p.add_argument("--trim", dest="trim", action="store_true", default=None, help="Crop transparent margins tightly around sprite")

@@ -1,6 +1,6 @@
 # Customizing PixelForge Default Settings
 
-PixelForge ships with sensible, general defaults (`preset: "sprite"`, `palette: "auto"`, `max_colors: 24`, `despill: true`, `heal_outline: "reinforce"`, `outline_color: "auto"`, `dither: "none"`), while letting any user or game project override defaults cleanly without repeating CLI flags.
+PixelForge ships with sensible, general defaults (`preset: "sprite"`, `palette: "auto"`, `max_colors: 24`, `despill: true`, `preserve_features: true`, `heal_outline: "reinforce"`, `outline_color: "auto"`, `dither: "none"`), while letting any user or game project override defaults cleanly without repeating CLI flags.
 
 ## Generate a Starter Config File
 
@@ -38,6 +38,7 @@ python "<SKILL_DIR>/scripts/run.py" doctor
   "anchor": "bottom-center",
   "dither": null,
   "despill": null,
+  "preserve_features": null,
   "heal_outline": null,
   "outline_color": "auto",
   "outline_max_luma": null,
@@ -46,4 +47,4 @@ python "<SKILL_DIR>/scripts/run.py" doctor
 }
 ```
 
-> **Tip**: Leaving `heal_outline` and `outline_max_luma` as `null` inherits `"reinforce"` / `86.0` for `--preset sprite` and `"off"` for `lineless`, `icon`, `tile`, `scene`, and `photo`. Set `"heal_outline": "wrap"` for thin props (fences, ropes, swords) or `"outline_color": "#RRGGBB"` to force a specific contour color.
+> **Tip**: Leaving `preserve_features`, `heal_outline`, and `outline_max_luma` as `null` inherits `true` / `"reinforce"` / `86.0` for `--preset sprite`, `true` / `"off"` for `icon`, and `false` / `"off"` for `lineless`, `tile`, `scene`, and `photo`. Set `"heal_outline": "wrap"` for thin props (fences, ropes, swords) or `"outline_color": "#RRGGBB"` to force a specific contour color.

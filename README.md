@@ -43,9 +43,9 @@ Most AI image generators output high-resolution `1024x1024` JPEGs with fake "pix
 
 **PixelForge solves this end-to-end with zero external API lock-in:**
 
-1. **First-Principles Grid Detection**: Automatically detects native pixel block pitch from tiny `16x16` icons up to detailed `256x256` sprites, or locks cleanly to any exact `--fit WxH` / `-W` / `-H` size while keeping 100% square pixels.
+1. **First-Principles Grid Detection (with Sub-Harmonic Protection)**: Automatically detects native pixel block pitch from tiny `16x16` icons up to detailed `256x256` sprites (avoiding half-period splits on wide-margin sheets), or locks cleanly to any exact `--fit WxH` / `-W` / `-H` size with symmetric center-aligned mapping keeping 100% square pixels.
 2. **6 Style Presets (`--preset`)**: `sprite`, `lineless`, `icon`, `tile`, `scene`, and `photo` — works for outlined RPG sprites, lineless neon indie art, seamless ground tiles, full-bleed landscapes, and real photos.
-3. **Automatic Chroma-Key Despill & 1px Contour Healing (`--despill`, `--heal-outline`)**: Eliminates magenta (`#FF00FF`), green (`#00FF00`), cyan, or any saturated chroma-key edge halos automatically, and repairs broken 1px exterior outlines (`reinforce` or non-shrinking `wrap`) by dynamically inferring each sprite's own contour color (`--outline-color auto` or `#RRGGBB`).
+3. **Feature-Preserving Sampling, Chroma Despill & Thin-Safe 1px Contour Healing (`--preserve-features`, `--despill`, `--heal-outline`)**: Separates crisp 1px outer contours from interior micro-features so tiny 1×1 eyes, thin glasses, smiles, and bright eye glints survive downsampling without thickening borders or eating narrow limbs/legs, while eliminating magenta (`#FF00FF`), green (`#00FF00`), cyan, or any saturated chroma-key edge halos automatically.
 4. **Adaptive CIELAB + Built-in & Lospec Palettes**: Preserves tiny vibrant accents (sparkling eyes, golden glints, flowers) or snaps cleanly to `gameboy`, `pico8`, `nes`, `cyberpunk`, `pastel`, `endesga32`, `stardew`, or any Lospec `.hex` / Aseprite `.gpl` file, with optional `bayer2` / `bayer4` ordered dithering.
 5. **Multi-Frame Sprite-Sheet Slicer (`slice`)**: Splits `CxR` animation strips into uniform aligned canvases (`--anchor bottom-center`) with a single shared palette across all frames.
 6. **AI Visual Critic & Declarative Patching (`patch`)**: Renders a zero-distortion 3-panel inspection sheet with `(x, y)` coordinates so your AI agent visually verifies every asset and fixes tiny pixel details surgically.
@@ -97,6 +97,7 @@ python skills/pixelforge/scripts/run.py init-config -o pixelforge.json
   "anchor": "bottom-center",
   "dither": null,
   "despill": null,
+  "preserve_features": null,
   "heal_outline": null,
   "outline_color": "auto",
   "outline_max_luma": null,
